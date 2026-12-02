@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "claw_memory_internal.h"
+#include "claw_utils_string.h"
 
 #include <ctype.h>
-#include <inttypes.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -60,30 +60,6 @@ char *dup_printf(const char *fmt, ...)
     return buf;
 }
 
-static void claw_memory_sanitize_session_id(const char *session_id, char *buf, size_t size)
-{
-    size_t off = 0;
-
-    if (!buf || size == 0) {
-        return;
-    }
-    buf[0] = '\0';
-    if (!session_id) {
-        return;
-    }
-
-    while (*session_id && off + 1 < size) {
-        char ch = *session_id++;
-
-        if (isalnum((unsigned char)ch) || ch == '-' || ch == '_') {
-            buf[off++] = ch;
-        } else {
-            buf[off++] = '_';
-        }
-    }
-    buf[off] = '\0';
-}
-
 size_t claw_memory_text_buffer_size(size_t max_chars)
 {
     if (max_chars == 0 || max_chars > CLAW_MEMORY_DEFAULT_MAX_MESSAGE_CHARS) {
@@ -94,26 +70,7 @@ size_t claw_memory_text_buffer_size(size_t max_chars)
 
 char *claw_memory_session_path_dup(const char *session_id)
 {
-    char safe_session_id[48];
-    uint32_t hash = 2166136261u;
-    const unsigned char *p = (const unsigned char *)session_id;
-    size_t len;
-
-    claw_memory_sanitize_session_id(session_id, safe_session_id, sizeof(safe_session_id));
-    while (p && *p) {
-        hash ^= *p++;
-        hash *= 16777619u;
-    }
-
-    len = strnlen(safe_session_id, sizeof(safe_session_id) - 1);
-    if (len > 24) {
-        safe_session_id[24] = '\0';
-    }
-
-    return dup_printf("%s/s_%s_%08" PRIx32 ".log",
-                      s_memory.session_root_dir,
-                      safe_session_id[0] ? safe_session_id : "default",
-                      hash);
+    return claw_utils_session_log_path_dup(s_memory.session_root_dir, session_id);
 }
 
 void claw_memory_normalize_session_text(const char *src,

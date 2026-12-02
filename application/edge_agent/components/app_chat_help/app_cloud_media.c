@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "cloud_media_internal.h"
+#ifdef EDGE_AGENT_LINGTTS
+#include "app_lingtts.h"
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -25,7 +28,11 @@
 #include "freertos/task.h"
 
 #define MEDIA_JOB_QUEUE_SIZE 3
+#ifdef EDGE_AGENT_LINGTTS
+#define MEDIA_WORKER_STACK 12288
+#else
 #define MEDIA_WORKER_STACK 8192
+#endif
 #define WEB_AUDIO_CACHE_FILES 3
 #define WEB_AUDIO_PREFIX "voice-"
 #define WEB_VOICE_WAIT_MS 15000
@@ -49,17 +56,30 @@ typedef struct {
     cJSON *profile;
     char *file;
     char *mime;
+    bool remove_transcribed_input;
     bool setup;
+#ifdef EDGE_AGENT_LINGTTS
+    bool offline_tts;
+#endif
     tts_reply_mode_t reply_mode;
     media_display_t *display;
 } cloud_media_job_t;
 
 static QueueHandle_t s_jobs;
 static atomic_int s_reply_mode;
+static portMUX_TYPE s_tts_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_default_tts[CLOUD_MEDIA_NAME_MAX + 1];
 
 void app_cloud_media_set_reply_mode(int mode)
 {
     atomic_store(&s_reply_mode, mode == TTS_REPLY_BOTH || mode == TTS_REPLY_ONLY ? mode : TTS_REPLY_OFF);
+}
+
+void app_cloud_media_set_default_tts(const char *selection)
+{
+    portENTER_CRITICAL(&s_tts_lock);
+    strlcpy(s_default_tts, selection, sizeof(s_default_tts));
+    portEXIT_CRITICAL(&s_tts_lock);
 }
 
 bool app_cloud_media_voice_only(void)
@@ -124,19 +144,40 @@ static esp_err_t cloud_media_queue_chat_tts(const claw_event_t *event, cJSON *pr
 }
 
 static esp_err_t enqueue(const claw_event_t *event, const char *kind, const char *name,
-                         const char *file, const char *mime, tts_reply_mode_t reply_mode, media_display_t *display)
+                         const char *file, const char *mime, tts_reply_mode_t reply_mode, media_display_t *display,
+                         bool remove_transcribed_input)
 {
     if (!s_jobs || !event->source_channel[0] || !event->chat_id[0]) return ESP_ERR_INVALID_STATE;
     if (event->text && strlen(event->text) > CLOUD_MEDIA_INPUT_MAX) return ESP_ERR_INVALID_SIZE;
+    const bool tts = strcmp(kind, "tts") == 0;
+    char selection[sizeof(s_default_tts)];
+    if (tts && (!name || !*name)) {
+        portENTER_CRITICAL(&s_tts_lock);
+        memcpy(selection, s_default_tts, sizeof(selection));
+        portEXIT_CRITICAL(&s_tts_lock);
+        name = selection;
+    }
+    const bool offline_only = tts && name && strcmp(name, CLOUD_MEDIA_OFFLINE_TTS) == 0;
     cloud_media_job_t *job = calloc(1, sizeof(*job));
     if (!job) return ESP_ERR_NO_MEM;
-    job->profile = cloud_media_select(kind, name);
-    if (!job->profile) {
+#ifdef EDGE_AGENT_LINGTTS
+    job->offline_tts = tts && (offline_only || !name || !*name) && app_lingtts_voice();
+    if (!job->offline_tts)
+#endif
+    {
+        if (!offline_only) job->profile = cloud_media_select(kind, name);
+    }
+    if (!job->profile
+#ifdef EDGE_AGENT_LINGTTS
+            && !job->offline_tts
+#endif
+    ) {
         free_job(job);
         return ESP_ERR_NOT_FOUND;
     }
     job->file = file ? strdup(file) : NULL;
     job->mime = mime ? strdup(mime) : NULL;
+    job->remove_transcribed_input = remove_transcribed_input;
     job->reply_mode = reply_mode;
     job->display = display;
     esp_err_t err = (file && !job->file) || (mime && !job->mime) ? ESP_ERR_NO_MEM :
@@ -295,10 +336,19 @@ static void media_worker(void *ctx)
             free_job(job);
             continue;
         }
-        esp_err_t err = cloud_media_request(job->profile, job->event.text, job->file, job->mime, &result);
+        const char *kind = cloud_media_string(job->profile, "kind");
+        esp_err_t err;
+#ifdef EDGE_AGENT_LINGTTS
+        if (job->offline_tts) {
+            kind = "tts";
+            err = app_lingtts_speak(job->event.text, &result);
+        } else
+#endif
+        {
+            err = cloud_media_request(job->profile, job->event.text, job->file, job->mime, &result);
+        }
         const char *failure = NULL;
         if (err == ESP_OK) {
-            const char *kind = cloud_media_string(job->profile, "kind");
             if (strcmp(kind, "stt") == 0) {
                 err = post_transcript(job, result);
             } else {
@@ -316,7 +366,10 @@ static void media_worker(void *ctx)
                 if (result[0] == '/') (void)unlink(result);
             }
         }
-        if (job->file && strcmp(job->event.source_cap, "web_chat") == 0) (void)unlink(job->file);
+        if (job->file && (strcmp(job->event.source_cap, "web_chat") == 0 ||
+                (err == ESP_OK && job->remove_transcribed_input))) {
+            (void)unlink(job->file);
+        }
         if (job->display) {
             xSemaphoreGive(job->display->done);
             release_display(job->display);
@@ -363,7 +416,7 @@ char *app_cloud_media_display_reply(claw_core_handle_t core, const claw_core_req
     atomic_init(&display->refs, 2); /* Caller and prospective queue worker. */
     atomic_init(&display->expired, false);
     make_event(event, channel, chat, text);
-    esp_err_t err = enqueue(event, "tts", NULL, NULL, NULL, TTS_REPLY_ONLY, display);
+    esp_err_t err = enqueue(event, "tts", NULL, NULL, NULL, TTS_REPLY_ONLY, display, false);
     free(event);
     char *voice = NULL;
     if (err != ESP_OK) {
@@ -390,7 +443,7 @@ bool app_cloud_media_deliver_reply(const claw_event_t *event)
     if (strcmp(channel, "qq") && strcmp(channel, "telegram") &&
             (mode != TTS_REPLY_BOTH || strcmp(channel, "web"))) return false;
     if (mode == TTS_REPLY_BOTH && claw_event_router_publish(event) != ESP_OK) return false;
-    esp_err_t err = enqueue(event, "tts", NULL, NULL, NULL, mode, NULL);
+    esp_err_t err = enqueue(event, "tts", NULL, NULL, NULL, mode, NULL, false);
     return mode == TTS_REPLY_BOTH || err == ESP_OK;
 }
 
@@ -403,9 +456,33 @@ esp_err_t app_cloud_media_web_transcribe(const char *session, const char *messag
     strlcpy(event->source_cap, "web_chat", sizeof(event->source_cap));
     strlcpy(event->message_id, message_id, sizeof(event->message_id));
     if (reply_to_source) strlcpy(event->target_channel, "source", sizeof(event->target_channel));
-    esp_err_t err = enqueue(event, "stt", NULL, path, NULL, TTS_REPLY_OFF, NULL);
+    esp_err_t err = enqueue(event, "stt", NULL, path, NULL, TTS_REPLY_OFF, NULL, false);
     free(event);
     return err;
+}
+
+/* Only gateway-owned voice attachments bypass the normal attachment route and are disposable. */
+static bool is_owned_gateway_audio(const claw_event_t *event, const cJSON *payload, const char *relative_path)
+{
+    static const struct {
+        const char *platform, *gateway;
+    } sources[] = {
+        {"qq", "qq_gateway"}, {"telegram", "tg_gateway"},
+        {"feishu", "feishu_gateway"}, {"wechat", "wechat_gateway"},
+    };
+    const char *platform = cloud_media_string(payload, "platform");
+    const char *saved_name = cloud_media_string(payload, "saved_name");
+    if (!platform || !saved_name || strcmp(platform, event->source_channel)) return false;
+    size_t len = strlen(platform);
+    if (strncmp(relative_path, platform, len) || relative_path[len] != '/') return false;
+    const char *chat = relative_path + len + 1;
+    const char *name = strchr(chat, '/');
+    if (!name || name == chat || strcmp(name + 1, saved_name) || strchr(saved_name, '/') ||
+            strncmp(saved_name, platform, len) || saved_name[len] != '_') return false;
+    for (size_t i = 0; i < sizeof(sources) / sizeof(*sources); ++i) {
+        if (!strcmp(platform, sources[i].platform) && !strcmp(event->source_cap, sources[i].gateway)) return true;
+    }
+    return false;
 }
 
 static bool transcribe_attachment(const claw_event_t *event, esp_err_t *status)
@@ -416,9 +493,9 @@ static bool transcribe_attachment(const claw_event_t *event, esp_err_t *status)
     const char *path = cloud_media_string(payload, "saved_path");
     const char *root = claw_paths_get(CLAW_PATH_DATA);
     size_t root_size = root ? strlen(root) : 0;
-    bool audio = (kind && (strcmp(kind, "voice") == 0 || strcmp(kind, "audio") == 0)) ||
-                 (mime && strncmp(mime, "audio/", 6) == 0) ||
-                 app_cloud_media_is_audio_file(path);
+    bool voice = kind && (strcmp(kind, "voice") == 0 || strcmp(kind, "audio") == 0);
+    bool audio_mime = mime && strncmp(mime, "audio/", 6) == 0;
+    bool audio = voice || audio_mime || app_cloud_media_is_audio_file(path);
     bool valid = path && root_size && strncmp(path, root, root_size) == 0 &&
                  strncmp(path + root_size, "/inbox/", 7) == 0 && !strstr(path + root_size, "/../");
     claw_event_t *copy = audio && valid ? malloc(sizeof(*copy)) : NULL;
@@ -426,7 +503,8 @@ static bool transcribe_attachment(const claw_event_t *event, esp_err_t *status)
     if (copy) {
         *copy = *event;
         copy->text = (char *)cloud_media_string(payload, "caption");
-        err = enqueue(copy, "stt", NULL, path, mime, TTS_REPLY_OFF, NULL);
+        bool disposable = (voice || audio_mime) && is_owned_gateway_audio(event, payload, path + root_size + 7);
+        err = enqueue(copy, "stt", NULL, path, mime, TTS_REPLY_OFF, NULL, disposable);
         free(copy);
     }
     cJSON_Delete(payload);
@@ -609,7 +687,7 @@ bool app_cloud_media_handle_event(const claw_event_t *event, esp_err_t *status)
         if (!copy) { *status = ESP_ERR_NO_MEM; return true; }
         *copy = *event;
         copy->text = (char *)text;
-        esp_err_t err = enqueue(copy, image ? "image" : "tts", NULL, NULL, NULL, TTS_REPLY_OFF, NULL);
+        esp_err_t err = enqueue(copy, image ? "image" : "tts", NULL, NULL, NULL, TTS_REPLY_OFF, NULL, false);
         free(copy);
         if (err == ESP_OK) { *status = ESP_OK; return true; }
         reply = media_error(err);
@@ -659,7 +737,7 @@ static esp_err_t send_from_agent(const char *json, const claw_cap_call_context_t
         if (ctx->channel && ctx->chat_id && channel && chat && strcmp(ctx->channel, channel) == 0 && strcmp(ctx->chat_id, chat) == 0) {
             event->reply_to_message_id = (char *)ctx->correlation_id;
         }
-        err = enqueue(event, kind, profile, NULL, NULL, TTS_REPLY_OFF, NULL);
+        err = enqueue(event, kind, profile, NULL, NULL, TTS_REPLY_OFF, NULL, false);
         free(event);
     }
     cJSON_Delete(input);
@@ -688,7 +766,7 @@ static esp_err_t register_tools(const app_claw_config_t *config, const app_claw_
         },
         {
             .id = "cloud_media_send", .name = "cloud_media_send", .family = "cloud_media",
-            .description = "Use this tool for requests to generate an image or send spoken audio with a saved cloud profile. The device delivers media to the original chat. Omit profile to use the first enabled model of its kind.",
+            .description = "Generate an image or send spoken audio to the original chat. For speech, omit profile to use the device's default TTS, pass a cloud profile name, or use @lingtts for installed offline speech. For images, omit profile to use the first enabled image model.",
             .kind = CLAW_CAP_KIND_CALLABLE, .cap_flags = CLAW_CAP_FLAG_CALLABLE_BY_LLM | CLAW_CAP_FLAG_ROOT_AGENT_ONLY,
             .input_schema_json = "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"image\",\"tts\"]},\"profile\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"kind\",\"text\"]}",
             .execute = send_from_agent,
@@ -704,6 +782,9 @@ esp_err_t app_cloud_media_init(void)
 {
     esp_err_t err = cloud_media_store_init();
     if (err != ESP_OK) return err;
+#ifdef EDGE_AGENT_LINGTTS
+    app_lingtts_init();
+#endif
     static const app_capability_external_group_t group = {
         .group_id = "cloud_media", .display_name = "Cloud media", .llm_visible_by_default = true,
         .reg = register_tools,

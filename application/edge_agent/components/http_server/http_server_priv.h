@@ -74,6 +74,14 @@ esp_err_t http_server_register_chat_help_routes(httpd_handle_t server);
 esp_err_t http_server_register_cloud_routes(httpd_handle_t server);
 esp_err_t http_server_register_skill_catalog_routes(httpd_handle_t server);
 esp_err_t http_server_register_files_routes(httpd_handle_t server);
+#if CONFIG_APP_CLAW_CAP_SKILL_MGR
+#define HTTP_SKILL_IMPORT_PREFIX "/.skill-import-"
+#define HTTP_SKILL_IMPORT_ID_LEN 16
+bool http_server_skill_import_touch(const char *upload_id);
+bool http_server_skill_import_installing(const char *staging, const char *skill_id);
+void http_server_skill_import_done(const char *upload_id);
+void http_server_stop_skill_import_cleanup(void);
+#endif
 #if CONFIG_APP_CLAW_LUA_MODULE_HTTP_SERVER
 esp_err_t http_server_register_lua_app_routes(httpd_handle_t server);
 #endif

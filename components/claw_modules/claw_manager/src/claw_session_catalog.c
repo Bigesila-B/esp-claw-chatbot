@@ -124,7 +124,8 @@ static esp_err_t visit_map(const claw_session_mgr_alias_map_t *map, void *ctx)
     strlcpy(info->chat_id, split + 1, sizeof(info->chat_id));
     esp_err_t err = ESP_OK;
     for (size_t i = 0; i < map->session_count; i++) {
-        snprintf(info->session_id, sizeof(info->session_id), "%s:%s", map->chat_key, map->sessions[i]);
+        err = claw_session_mgr_format_mapped_id(map, map->sessions[i], info->session_id, sizeof(info->session_id), NULL);
+        if (err != ESP_OK) break;
         cJSON *item = find_locked("session_id", info->session_id);
         if (!item) {
             if (cJSON_GetArraySize(s_catalog.items) >= CATALOG_MAX_ITEMS) { err = ESP_ERR_NO_MEM; break; }

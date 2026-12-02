@@ -148,7 +148,13 @@ export const FilesPage: Component = () => {
     try {
       const upload = await prepareImageUpload(file);
       const destination = upload === file ? target : compressedImagePath(target, upload.type);
-      await uploadFile(destination, upload);
+      try {
+        await uploadFile(destination, upload);
+      } catch (error) {
+        if ((error as Error).message !== 'file_exists') throw error;
+        if (!window.confirm(tf('fileConfirmReplace', { path: destination }))) return;
+        await uploadFile(destination, upload, { replace: true });
+      }
       setUploadPath('');
       setChosenFile(null);
       setFileChosenName(null);
@@ -157,7 +163,9 @@ export const FilesPage: Component = () => {
         : tf('uploadImageCompressed', { size: imageUploadSize(upload) }), 'success');
       await loadList();
     } catch (err) {
-      pushToast((err as Error).message, 'error');
+      const message = (err as Error).message;
+      pushToast(message === 'file_not_replaceable' ? t('fileNotReplaceable') : message === 'upload_backup_exists'
+        ? t('fileUploadBackupExists') : message, 'error');
     } finally {
       setUploading(false);
     }

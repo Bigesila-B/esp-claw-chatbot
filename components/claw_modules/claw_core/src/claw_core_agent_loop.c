@@ -359,6 +359,12 @@ void claw_core_agent_loop_task(void *arg)
                 goto finish_request;
             }
 
+            if ((request.view.flags & CLAW_CORE_REQUEST_FLAG_TEXT_RETRY) &&
+                    (llm_response.tool_call_count || claw_core_is_text_tool_call(llm_response.text))) {
+                err = ESP_ERR_NOT_SUPPORTED;
+                response.view.error_message = claw_utils_string_dup("Text retry cannot execute tools");
+                goto finish_request;
+            }
             if (llm_response.tool_call_count == 0) {
                 claw_core_control_set_phase(core, CLAW_CORE_AGENT_LOOP_PHASE_FINALIZING);
                 claw_core_publish_stage_note_for_round(core, &request.view, iteration);
@@ -368,12 +374,6 @@ void claw_core_agent_loop_task(void *arg)
                 err = ESP_OK;
                 break;
             }
-            if (request.view.flags & CLAW_CORE_REQUEST_FLAG_TEXT_RETRY) {
-                err = ESP_ERR_NOT_SUPPORTED;
-                response.view.error_message = claw_utils_string_dup("Text retry cannot execute tools");
-                goto finish_request;
-            }
-
             claw_core_control_set_phase(core, CLAW_CORE_AGENT_LOOP_PHASE_AFTER_LLM_BEFORE_TOOL);
             {
                 bool drained = false;

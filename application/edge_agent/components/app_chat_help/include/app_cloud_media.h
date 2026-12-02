@@ -9,6 +9,8 @@
 
 esp_err_t app_cloud_media_init(void);
 void app_cloud_media_set_reply_mode(int mode);
+void app_cloud_media_set_default_tts(const char *selection);
+bool app_cloud_media_tts_default_valid(const char *selection);
 bool app_cloud_media_voice_only(void);
 char *app_cloud_media_display_reply(claw_core_handle_t core, const claw_core_request_t *request, const char *text);
 bool app_cloud_media_deliver_reply(const claw_event_t *event);

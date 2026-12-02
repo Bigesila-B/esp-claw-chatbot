@@ -144,6 +144,19 @@ static esp_err_t recover_missing_files(const char *src_dir, const char *dst_dir)
             if (dst_exists) {
                 continue;  // keep whatever is already there, even if corrupt
             }
+            if (strcmp(entry->d_name, "router_rules.json") == 0) {
+                size_t path_len = strlen(dst_path);
+                if (path_len + sizeof(".bak") > sizeof(dst_path)) {
+                    result = ESP_ERR_INVALID_SIZE;
+                    continue;
+                }
+                memcpy(dst_path + path_len, ".bak", sizeof(".bak"));
+                bool backup_exists = stat(dst_path, &dst_st) == 0 && S_ISREG(dst_st.st_mode);
+                dst_path[path_len] = '\0';
+                if (backup_exists) {
+                    continue;  // let the router recover the last saved rules
+                }
+            }
             esp_err_t copy_err = copy_file(src_path, dst_path);
             if (copy_err != ESP_OK) {
                 result = copy_err;

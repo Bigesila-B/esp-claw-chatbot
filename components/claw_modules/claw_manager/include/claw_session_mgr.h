@@ -46,6 +46,7 @@ typedef struct {
     char current_alias[CLAW_SESSION_MGR_ALIAS_MAX + 1];
     size_t session_count;
     char sessions[CLAW_SESSION_MGR_MAX_SESSIONS][CLAW_SESSION_MGR_ALIAS_MAX + 1];
+    bool legacy_history;
 } claw_session_mgr_alias_map_t;
 
 typedef esp_err_t (*claw_session_mgr_delete_session_fn_t)(const char *session_id,
@@ -76,6 +77,9 @@ esp_err_t claw_session_mgr_catalog_delete(const char *id);
 esp_err_t claw_session_mgr_set_delivery(const char *session_id, const char *state);
 void claw_session_mgr_set_change_callback(void (*callback)(void *), void *ctx);
 esp_err_t claw_session_mgr_catalog_touch(const char *session_id, const char *text);
+
+/* Replace a file on FATFS, retaining a .bak if rollback fails. The caller serializes access. */
+esp_err_t claw_session_file_replace(const char *temporary, const char *path);
 
 bool claw_session_mgr_alias_is_valid(const char *alias);
 bool claw_session_mgr_is_configured(void);

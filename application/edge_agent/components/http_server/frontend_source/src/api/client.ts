@@ -14,6 +14,7 @@ export type AppConfig = {
   auto_stickers: string;
   sticker_rate: string;
   tts_reply_mode: string;
+  tts_default: string;
   llm_api_key: string;
   llm_backend_type: string;
   llm_model: string;
@@ -88,7 +89,7 @@ export const GROUP_FIELDS: Record<ConfigGroup, (keyof AppConfig)[]> = {
   capabilities: ['enabled_cap_groups', 'llm_visible_cap_groups'],
   skills: ['enabled_lua_modules'],
   time: ['time_timezone'],
-  chat: ['show_tool_progress', 'auto_stickers', 'sticker_rate', 'tts_reply_mode'],
+  chat: ['show_tool_progress', 'auto_stickers', 'sticker_rate', 'tts_reply_mode', 'tts_default'],
 };
 
 export function blankConfig(): Partial<AppConfig> {
@@ -301,15 +302,15 @@ export async function saveFileContent(path: string, content: string | Blob) {
   const body =
     content instanceof Blob ? content : new Blob([content], { type: 'text/plain; charset=utf-8' });
   return request<unknown>(
-    '/api/files/upload?path=' + encodeURIComponent(path),
+    '/api/files/upload?replace=1&path=' + encodeURIComponent(path),
     { method: 'POST', body },
     'Failed to save file',
   );
 }
 
-export async function uploadFile(path: string, file: File) {
+export async function uploadFile(path: string, file: File, options: { replace?: boolean } = {}) {
   return request<unknown>(
-    '/api/files/upload?path=' + encodeURIComponent(path),
+    '/api/files/upload?path=' + encodeURIComponent(path) + (options.replace ? '&replace=1' : ''),
     { method: 'POST', body: file },
     'Failed to upload file',
   );

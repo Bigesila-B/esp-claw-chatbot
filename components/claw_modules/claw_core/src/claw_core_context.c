@@ -661,6 +661,10 @@ esp_err_t claw_core_build_iteration_context(claw_core_state_t *core,
     err = append_prompt_section(&system_prompt, "Core Request", turn_prompt);
     free(turn_prompt);
     turn_prompt = NULL;
+    if (err == ESP_OK && (request->view.flags & CLAW_CORE_REQUEST_FLAG_TEXT_RETRY)) {
+        err = append_prompt_section(&system_prompt, "Text Retry",
+                                    "Respond in plain text. If tools are required, say so. Never output tool call markup.");
+    }
     if (err != ESP_OK) {
         goto cleanup;
     }

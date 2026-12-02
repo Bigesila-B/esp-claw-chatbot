@@ -26,6 +26,8 @@ typedef struct {
     const char *path;
     size_t max_bytes;
     esp_err_t write_error;
+    cap_im_attachment_active_fn is_active;
+    const void *context;
 } cap_im_attachment_download_t;
 
 static uint64_t cap_im_attachment_fnv1a64(const char *text)
@@ -263,6 +265,10 @@ static esp_err_t cap_im_attachment_download_event_handler(esp_http_client_event_
     if (!dl || event->event_id != HTTP_EVENT_ON_DATA || event->data_len <= 0) {
         return ESP_OK;
     }
+    if (dl->is_active && !dl->is_active(dl->context)) {
+        dl->write_error = ESP_ERR_INVALID_STATE;
+        return dl->write_error;
+    }
     int status = esp_http_client_get_status_code(event->client);
     if (status < 200 || status >= 300 || dl->write_error != ESP_OK) {
         return dl->write_error;
@@ -284,13 +290,30 @@ esp_err_t cap_im_attachment_download_url_to_file(const char *log_tag,
                                                  size_t max_bytes,
                                                  size_t *out_bytes)
 {
+    return cap_im_attachment_download_url_if_active(log_tag, url, dest_path, max_bytes,
+                                                    out_bytes, NULL, NULL);
+}
+
+esp_err_t cap_im_attachment_download_url_if_active(const char *log_tag,
+                                                   const char *url,
+                                                   const char *dest_path,
+                                                   size_t max_bytes,
+                                                   size_t *out_bytes,
+                                                   cap_im_attachment_active_fn is_active,
+                                                   const void *context)
+{
     if (!url || !url[0] || !dest_path || !dest_path[0]) {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (is_active && !is_active(context)) {
+        return ESP_ERR_INVALID_STATE;
     }
 
     cap_im_attachment_download_t dl = {
         .path = dest_path,
         .max_bytes = max_bytes ? max_bytes : (2 * 1024 * 1024),
+        .is_active = is_active,
+        .context = context,
     };
     esp_http_client_config_t config = {
         .url = url,
@@ -308,13 +331,18 @@ esp_err_t cap_im_attachment_download_url_to_file(const char *log_tag,
 
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
-    if (dl.write_error != ESP_OK) {
+    if (is_active && !is_active(context)) {
+        err = ESP_ERR_INVALID_STATE;
+    } else if (dl.write_error != ESP_OK) {
         err = dl.write_error;
     } else if (err == ESP_OK && (status < 200 || status >= 300 || !dl.writer.bytes ||
                                  !esp_http_client_is_complete_data_received(client))) {
         err = ESP_FAIL;
     }
     esp_http_client_cleanup(client);
+    if (is_active && !is_active(context)) {
+        err = ESP_ERR_INVALID_STATE;
+    }
     if (dl.writer.file) {
         esp_err_t finish = claw_image_cache_finish(&dl.writer, err == ESP_OK);
         if (err == ESP_OK) {
@@ -322,6 +350,7 @@ esp_err_t cap_im_attachment_download_url_to_file(const char *log_tag,
         }
     }
     if (err != ESP_OK) {
+        if (err == ESP_ERR_INVALID_STATE && is_active && !is_active(context)) return err;
         ESP_LOGW(log_tag, "attachment download failed: err=%s http=%d bytes=%u",
                  esp_err_to_name(err), status, (unsigned int)dl.writer.bytes);
         return err;

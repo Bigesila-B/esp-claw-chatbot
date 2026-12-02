@@ -81,10 +81,14 @@ import LinkToSource from '@/components/LinkToSource.astro';
      After the device is running, settings can also persist via NVS, so runtime changes do not require a rebuild. See [Configuration](@lang/reference-project/configuration).
    </Aside>
 
-5. **Build and flash**
+5. **Build and flash a new device**
 
    ```bash
    idf.py build
    idf.py flash monitor
    ```
 </Steps>
+
+To preserve existing settings and chat history, build for the installed board and partition layout. From `application/edge_agent`, run `python tools/flash_update.py --build-dir build --port COM3`. Add `--with-system` to update bundled skills and other system files. On a multi-slot layout, use `--app-slot` to select the active app slot. The updater checks the installed partition table before writing. Back up and migrate the device when switching layouts.
+
+For a new device, run `idf.py storage-flash` to provision the sample files. This explicit command overwrites writable storage.

@@ -2343,6 +2343,7 @@ static esp_err_t delete_session_unlocked(const char *session_id,
     char *data_path = NULL;
     char *idx_path = NULL;
     char *blocked_path = NULL;
+    char *summary_path = NULL;
     bool deleted_any = false;
     esp_err_t err = ESP_OK;
 
@@ -2361,11 +2362,16 @@ static esp_err_t delete_session_unlocked(const char *session_id,
     }
     idx_path = session_history_idx_path_dup(data_path);
     blocked_path = session_history_blocked_path_dup(data_path);
-    if (!idx_path || !blocked_path) {
+    summary_path = session_history_summary_path_dup(data_path);
+    if (!idx_path || !blocked_path || !summary_path) {
         err = ESP_ERR_NO_MEM;
         goto cleanup;
     }
 
+    err = session_history_unlink_path(summary_path, &deleted_any);
+    if (err != ESP_OK) {
+        goto cleanup;
+    }
     err = session_history_unlink_path(data_path, &deleted_any);
     if (err != ESP_OK) {
         goto cleanup;
@@ -2383,6 +2389,7 @@ cleanup:
     free(data_path);
     free(idx_path);
     free(blocked_path);
+    free(summary_path);
     if (err == ESP_OK) {
         *out_deleted_any = deleted_any;
     }

@@ -8,6 +8,7 @@
 
 #include "cJSON.h"
 #include "claw_cap.h"
+#include "claw_utils_string.h"
 
 #include "cap_mcp_client.h"
 #include "cap_mcp_client_priv.h"
@@ -205,97 +206,200 @@ static esp_err_t cap_mcp_last_image_execute(const char *input_json, const claw_c
     return err;
 }
 
+static bool read_offset(const cJSON *input, const char *key, size_t *offset)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(input, key);
+    if (item && (!cJSON_IsNumber(item) || item->valueint < 0 || item->valuedouble != item->valueint)) {
+        return false;
+    }
+    *offset = item ? (size_t)item->valueint : 0;
+    return true;
+}
+
+static esp_err_t format_tool_schema(const cJSON *tool, bool output_schema, bool explicit_schema,
+                                    size_t start, char *output, size_t size)
+{
+    const char *label = output_schema ? "Output" : "Input";
+    const char *schema_name = output_schema ? "output" : "input";
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tool, "name"));
+    const char *description = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tool, "description"));
+    const cJSON *schema = cJSON_GetObjectItemCaseSensitive(tool, output_schema ? "outputSchema" : "inputSchema");
+    const cJSON *other = cJSON_GetObjectItemCaseSensitive(tool, "outputSchema");
+    if (!schema) {
+        snprintf(output, size, "(No %s schema declared.)", label);
+        return ESP_OK;
+    }
+    char *text = cJSON_PrintUnformatted(schema);
+    if (!text) {
+        return ESP_ERR_NO_MEM;
+    }
+    size_t len = strlen(text);
+    if (start >= len || ((unsigned char)text[start] & 0xc0) == 0x80) {
+        cJSON_free(text);
+        snprintf(output, size, "Error: invalid schema_offset.");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bool include_description = !start && description && *description;
+    size_t brief = include_description ? claw_utils_utf8_prefix_len(description, 160) : 0;
+    int head = snprintf(output, size, "%s%s%.*s%s\n%s schema %s(byte %zu of %zu):\n",
+                        name, include_description ? ": " : "", (int)brief, include_description ? description : "",
+                        include_description && description[brief] ? "…" : "", label, start ? "continued " : "", start, len);
+    if (head < 0 || (size_t)head >= size) {
+        cJSON_free(text);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t room = size - (size_t)head - 1;
+    size_t bytes = len - start;
+    if (bytes > room) {
+        static const char footer[] = "\n(Schema incomplete. Use schema=\"%s\" and schema_offset=%zu with the same tool_name and cursor.)";
+        int reserve = snprintf(NULL, 0, footer, schema_name, len);
+        bytes = reserve >= 0 && (size_t)reserve < room ?
+                claw_utils_utf8_prefix_len(text + start, room - (size_t)reserve) : 0;
+        if (!bytes) {
+            cJSON_free(text);
+            return ESP_ERR_INVALID_SIZE;
+        }
+        memcpy(output + head, text + start, bytes);
+        snprintf(output + head + bytes, room - bytes + 1, footer, schema_name, start + bytes);
+    } else {
+        memcpy(output + head, text + start, bytes + 1);
+        if (!explicit_schema && !start && cJSON_IsObject(other)) {
+            char *second = cJSON_PrintUnformatted(other);
+            static const char heading[] = "\nOutput schema:\n";
+            static const char hint[] = "\n(Request schema=\"output\" to inspect the output schema.)";
+            if (second && strlen(second) + sizeof(heading) - 1 <= room - bytes) {
+                snprintf(output + head + bytes, room - bytes + 1, "%s%s", heading, second);
+            } else if (sizeof(hint) - 1 <= room - bytes) {
+                memcpy(output + head + bytes, hint, sizeof(hint));
+            }
+            cJSON_free(second);
+        }
+    }
+    cJSON_free(text);
+    return ESP_OK;
+}
+
 static esp_err_t cap_mcp_list_execute(const char *input_json,
                                       const claw_cap_call_context_t *ctx,
                                       char *output,
                                       size_t output_size)
 {
-    cJSON *result = NULL;
-    const char *error_message = NULL;
-    cJSON *tools_array = NULL;
-    cJSON *tool = NULL;
-    size_t offset = 0;
-    esp_err_t err;
-
     (void)ctx;
+    if (!output_size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
 
     cJSON *input = cJSON_Parse(input_json);
     const char *selected_name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "tool_name"));
-    err = cap_mcp_client_list_tools(input, &result);
-    if (err != ESP_OK) {
+    const cJSON *schema_arg = cJSON_GetObjectItemCaseSensitive(input, "schema");
+    const char *schema = cJSON_GetStringValue(schema_arg);
+    size_t index, schema_offset;
+    if (!cJSON_IsObject(input) || !read_offset(input, "offset", &index) ||
+            !read_offset(input, "schema_offset", &schema_offset) ||
+            (schema_arg && (!selected_name || !schema || (strcmp(schema, "input") && strcmp(schema, "output")))) ||
+            (schema_offset && !selected_name)) {
         cJSON_Delete(input);
-        return cap_mcp_format_request_error(err, output, output_size);
+        snprintf(output, output_size, "Error: invalid tools/list arguments.");
+        return ESP_ERR_INVALID_ARG;
+    }
+    cJSON *result = NULL;
+    esp_err_t err = cap_mcp_client_list_tools(input, &result);
+    if (err != ESP_OK) {
+        cap_mcp_format_request_error(err, output, output_size);
+        goto done;
     }
 
-    error_message = cJSON_GetStringValue(cJSON_GetObjectItem(result, "error_message"));
+    const char *error_message = cJSON_GetStringValue(cJSON_GetObjectItem(result, "error_message"));
     if (error_message && error_message[0]) {
         snprintf(output, output_size, "Error: %s", error_message);
-        cJSON_Delete(result);
-        cJSON_Delete(input);
-        return ESP_OK;
+        goto done;
     }
 
-    tools_array = cJSON_GetObjectItem(result, "tools");
+    const cJSON *tools_array = cJSON_GetObjectItem(result, "tools");
     if (!cJSON_IsArray(tools_array)) {
-        cJSON_Delete(result);
-        cJSON_Delete(input);
-        return cap_mcp_format_request_error(ESP_ERR_INVALID_RESPONSE, output, output_size);
+        err = cap_mcp_format_request_error(ESP_ERR_INVALID_RESPONSE, output, output_size);
+        goto done;
     }
-    if (output_size > 0) {
+
+    const cJSON *cursor = cJSON_GetObjectItemCaseSensitive(result, "nextCursor");
+    size_t count = (size_t)cJSON_GetArraySize(tools_array), used = 0;
+    const cJSON *tool;
+    output[0] = '\0';
+    if (selected_name) {
         cJSON_ArrayForEach(tool, tools_array) {
-            const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(tool, "name"));
-            const char *description = cJSON_GetStringValue(cJSON_GetObjectItem(tool, "description"));
-            if (selected_name && (!name || strcmp(name, selected_name) != 0)) {
-                continue;
-            }
-            if (selected_name) {
-                const cJSON *schema = cJSON_GetObjectItemCaseSensitive(tool, "inputSchema");
-                char *schema_json = cJSON_PrintUnformatted(schema);
-                int written = snprintf(output, output_size, "%s: %s\nInput schema: %s",
-                                       name, description ? description : "", schema_json ? schema_json : "{}");
-                cJSON_free(schema_json);
-                const cJSON *output_schema = cJSON_GetObjectItemCaseSensitive(tool, "outputSchema");
-                if (written >= 0 && (size_t)written < output_size && cJSON_IsObject(output_schema)) {
-                    char *output_schema_json = cJSON_PrintUnformatted(output_schema);
-                    if (output_schema_json) {
-                        snprintf(output + written, output_size - written, "\nOutput schema: %s", output_schema_json);
-                        cJSON_free(output_schema_json);
-                    }
+            const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tool, "name"));
+            if (name && !strcmp(name, selected_name)) {
+                err = format_tool_schema(tool, schema && !strcmp(schema, "output"), schema_arg != NULL,
+                                         schema_offset, output, output_size);
+                if (err == ESP_ERR_INVALID_SIZE) {
+                    snprintf(output, output_size, "Error: output buffer too small for schema paging.");
                 }
-                cJSON_Delete(result);
-                cJSON_Delete(input);
-                return ESP_OK;
+                goto done;
             }
-            int written = snprintf(output + offset,
-                                   output_size - offset,
-                                   "- %s: %s\n",
-                                   name ? name : "(no name)",
-                                   description ? description : "");
-
-            if (written < 0 || (size_t)written >= output_size - offset) {
-                offset = output_size - 1;
-                break;
-            }
-            offset += (size_t)written;
         }
+    } else if (index > count) {
+        err = ESP_ERR_INVALID_ARG;
+        snprintf(output, output_size, "Error: offset is outside this MCP page.");
+        goto done;
     }
 
-    cJSON *next_cursor = cJSON_GetObjectItem(result, "nextCursor");
-    if (cJSON_IsString(next_cursor) && next_cursor->valuestring[0] && offset < output_size - 1) {
-        offset += snprintf(output + offset,
-                           output_size - offset,
-                           "\n(nextCursor: %s)",
-                           next_cursor->valuestring);
-    }
-    if (offset == 0) {
-        snprintf(output, output_size, "%s", selected_name ? "(tool not found on this page)" : "(no tools)");
-    } else if (offset >= output_size) {
-        output[output_size - 1] = '\0';
+    static const char local_footer[] = "\n(Continue on this page with offset=%zu and the same cursor.)";
+    int reserved = snprintf(NULL, 0, local_footer, count);
+    for (tool = selected_name ? NULL : cJSON_GetArrayItem(tools_array, (int)index);
+            tool && reserved >= 0 && (size_t)reserved < output_size - used; tool = tool->next) {
+        size_t room = output_size - used - (size_t)reserved;
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tool, "name"));
+        const char *description = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tool, "description"));
+        name = name ? name : "(no name)";
+        size_t brief = claw_utils_utf8_prefix_len(description, 160);
+        bool shortened = description && description[brief];
+        int line = snprintf(output + used, room, "- %s: %.*s%s\n", name, (int)brief,
+                            description ? description : "", shortened ? "…" : "");
+        if (line < 0 || (size_t)line >= room) {
+            line = snprintf(output + used, room, "- %s\n", name);
+        }
+        if (line < 0 || (size_t)line >= room) {
+            output[used] = '\0';
+            break;
+        }
+        used += (size_t)line;
+        ++index;
     }
 
+    if (!selected_name && index < count) {
+        if (!used) {
+            snprintf(output, output_size, "Error: output buffer too small to list this MCP tool.");
+            err = ESP_ERR_INVALID_SIZE;
+        } else {
+            snprintf(output + used, output_size - used, local_footer, index);
+        }
+        goto done;
+    }
+    if (selected_name) {
+        int msg = snprintf(output, output_size, "(tool not found on this page)");
+        used = msg >= 0 && (size_t)msg < output_size ? (size_t)msg : output_size - 1;
+    }
+    if (cJSON_IsString(cursor) && cursor->valuestring[0]) {
+        char *quoted = cJSON_PrintUnformatted(cursor);
+        static const char remote_footer[] = "\n(nextCursor: %s)\n";
+        if (quoted && strlen(quoted) + sizeof(remote_footer) - 3 < output_size - used) {
+            snprintf(output + used, output_size - used, remote_footer, quoted);
+        } else if (quoted && used && !selected_name) {
+            snprintf(output + used, output_size - used, local_footer, count);
+        } else {
+            snprintf(output, output_size, "Error: MCP cursor did not fit in the output.");
+            err = quoted ? ESP_ERR_INVALID_SIZE : ESP_ERR_NO_MEM;
+        }
+        cJSON_free(quoted);
+    } else if (!used) {
+        snprintf(output, output_size, "%s", count ? "(end of tools on this page)" : "(no tools)");
+    }
+
+done:
     cJSON_Delete(result);
     cJSON_Delete(input);
-    return ESP_OK;
+    return err;
 }
 
 static esp_err_t cap_mcp_discover_execute(const char *input_json,
@@ -371,11 +475,12 @@ static const claw_cap_descriptor_t s_mcp_client_descriptors[] = {
         .id = "mcp_list_tools",
         .name = "mcp_list_tools",
         .family = "mcp",
-        .description = "List tools on the named or default MCP server. Set tool_name to inspect a tool's declared schemas.",
+        .description = "List tools on the named or default MCP server. Follow offset on the same page or nextCursor for the next server page. Set tool_name to inspect schemas and follow schema_offset when a schema is split.",
         .kind = CLAW_CAP_KIND_CALLABLE,
         .cap_flags = CLAW_CAP_FLAG_CALLABLE_BY_LLM,
         .input_schema_json =
-        "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Saved server name\"},\"server_url\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"}}}",
+        "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Saved server name\"},\"server_url\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"},"
+        "\"tool_name\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"schema\":{\"type\":\"string\",\"enum\":[\"input\",\"output\"]},\"schema_offset\":{\"type\":\"integer\",\"minimum\":0}}}",
         .execute = cap_mcp_list_execute,
     },
     {

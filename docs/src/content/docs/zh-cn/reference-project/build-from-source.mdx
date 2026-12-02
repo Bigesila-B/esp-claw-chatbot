@@ -81,10 +81,14 @@ import LinkToSource from '@/components/LinkToSource.astro';
      设备运行后，配置也可通过 NVS 持久化，运行时修改无需重新编译。详见 [配置说明](@lang/reference-project/configuration)。
    </Aside>
 
-5. **编译与烧录**
+5. **编译与烧录新设备**
 
    ```bash
    idf.py build
    idf.py flash monitor
    ```
 </Steps>
+
+已有配置和聊天记录的设备，请用与设备相同的板型及分区配置编译，然后在 `application/edge_agent` 中执行 `python tools/flash_update.py --build-dir build --port COM3`。如需更新内置技能等系统文件，加上 `--with-system`。多应用分区设备还需用 `--app-slot` 指定当前运行的分区。升级工具会先核对分区表，分区不一致时需要先备份和迁移数据。
+
+新设备如需预置示例文件，可单独执行 `idf.py storage-flash`。这个命令会覆盖可写存储。

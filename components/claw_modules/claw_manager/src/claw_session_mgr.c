@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "claw_session_mgr.h"
+#include "claw_utils_string.h"
 
 #include <errno.h>
 #include <dirent.h>
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #include "cJSON.h"
@@ -30,12 +32,17 @@ esp_err_t claw_session_file_replace(const char *temporary, const char *path)
     sprintf(backup, "%s.bak", path);
     bool moved = false;
     esp_err_t err = ESP_FAIL;
-    if (remove(backup) != 0 && errno != ENOENT) goto done;
-    if (rename(path, backup) == 0) moved = true;
-    else if (errno != ENOENT) goto done;
+    struct stat current;
+    if (stat(path, &current) == 0) {
+        if (remove(backup) != 0 && errno != ENOENT) goto done;
+        if (rename(path, backup) != 0) goto done;
+        moved = true;
+    } else if (errno != ENOENT) {
+        goto done;
+    }
     if (rename(temporary, path) == 0) {
         err = ESP_OK;
-        if (moved && remove(backup) != 0) ESP_LOGW(TAG, "Backup cleanup failed: %d", errno);
+        if (remove(backup) != 0 && errno != ENOENT) ESP_LOGW(TAG, "Backup cleanup failed: %d", errno);
     } else if (moved && rename(backup, path) != 0) {
         ESP_LOGE(TAG, "Session file rollback failed: %d", errno);
     }
@@ -75,6 +82,7 @@ static esp_err_t recover_session_files(const char *directory)
 #define CLAW_SESSION_MGR_MAP_ROOT_SIZE 192
 #define CLAW_SESSION_MGR_DEFAULT_BASE "default_"
 #define CLAW_SESSION_MGR_DEFAULT_ALIAS CLAW_SESSION_MGR_DEFAULT_BASE "01"
+#define CLAW_SESSION_MGR_LEGACY_ALIAS "legacy"
 #define CLAW_SESSION_MGR_SUBAGENT_MAX 16
 
 typedef struct {
@@ -281,7 +289,8 @@ static esp_err_t claw_session_mgr_validate_alias_map(const claw_session_mgr_alia
             }
         }
     }
-    if (!claw_session_mgr_alias_exists(map, map->current_alias)) {
+    if (!claw_session_mgr_alias_exists(map, map->current_alias) ||
+            (map->legacy_history && !claw_session_mgr_alias_exists(map, CLAW_SESSION_MGR_LEGACY_ALIAS))) {
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -314,7 +323,8 @@ static esp_err_t claw_session_mgr_write_mapping_locked(const claw_session_mgr_al
         return ESP_ERR_NO_MEM;
     }
     if (!cJSON_AddStringToObject(root, "chat_key", map->chat_key) ||
-            !cJSON_AddStringToObject(root, "current_alias", map->current_alias)) {
+            !cJSON_AddStringToObject(root, "current_alias", map->current_alias) ||
+            (map->legacy_history && !cJSON_AddTrueToObject(root, "legacy_history"))) {
         cJSON_Delete(root);
         cJSON_Delete(sessions);
         return ESP_ERR_NO_MEM;
@@ -348,6 +358,76 @@ static esp_err_t claw_session_mgr_write_mapping_locked(const claw_session_mgr_al
     free(temporary);
     free(json);
     return ok ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t claw_session_mgr_history_exists(const char *path, bool *exists)
+{
+    struct stat file;
+    if (stat(path, &file) == 0) {
+        *exists = S_ISREG(file.st_mode) && file.st_size > 0;
+        return ESP_OK;
+    }
+    *exists = false;
+    return errno == ENOENT ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t claw_session_mgr_check_unknown_history(const char *bare_path, const char *default_path)
+{
+    const char *bare_name = strrchr(bare_path, '/') + 1;
+    const char *default_name = strrchr(default_path, '/') + 1;
+    size_t prefix_len = strlen(bare_name) - (sizeof("00000000.log") - 1);
+    DIR *dir = opendir(s_session_mgr.session_root_dir);
+    if (!dir) return ESP_FAIL;
+
+    /* The hashed suffix cannot identify an old named alias. Recover only proven IDs. */
+    esp_err_t err = ESP_OK;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir))) {
+        const char *name = entry->d_name;
+        size_t len = strlen(name);
+        if (len >= prefix_len + sizeof("00000000.log") - 1 &&
+                strncasecmp(name, bare_name, prefix_len) == 0 &&
+                strcasecmp(name + len - (sizeof(".log") - 1), ".log") == 0 &&
+                strcasecmp(name, bare_name) && strcasecmp(name, default_name)) {
+            err = ESP_ERR_INVALID_RESPONSE;
+            break;
+        }
+    }
+    if (!entry && errno != 0) err = ESP_FAIL;
+    closedir(dir);
+    return err;
+}
+
+static esp_err_t claw_session_mgr_recover_blank_mapping(const char *chat_key, claw_session_mgr_alias_map_t *map)
+{
+    char *default_id = claw_utils_string_dup_printf("%s:%s", chat_key, CLAW_SESSION_MGR_DEFAULT_ALIAS);
+    char *bare_path = claw_utils_session_log_path_dup(s_session_mgr.session_root_dir, chat_key);
+    char *default_path = default_id ? claw_utils_session_log_path_dup(s_session_mgr.session_root_dir, default_id) : NULL;
+    free(default_id);
+    bool legacy = false;
+    bool known_default = false;
+    esp_err_t err = bare_path && default_path ? claw_session_mgr_history_exists(bare_path, &legacy) : ESP_ERR_NO_MEM;
+    if (err == ESP_OK) err = claw_session_mgr_history_exists(default_path, &known_default);
+    if (err == ESP_OK && !legacy && !known_default) err = claw_session_mgr_check_unknown_history(bare_path, default_path);
+    free(bare_path);
+    free(default_path);
+    if (err != ESP_OK) return err;
+
+    strlcpy(map->chat_key, chat_key, sizeof(map->chat_key));
+    if (known_default || !legacy) {
+        strlcpy(map->sessions[map->session_count++], CLAW_SESSION_MGR_DEFAULT_ALIAS, sizeof(map->sessions[0]));
+    }
+    if (legacy) {
+        strlcpy(map->sessions[map->session_count++], CLAW_SESSION_MGR_LEGACY_ALIAS, sizeof(map->sessions[0]));
+    }
+    strlcpy(map->current_alias, map->sessions[0], sizeof(map->current_alias));
+    map->legacy_history = legacy;
+    err = claw_session_mgr_write_mapping_locked(map);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not save recovered session mapping: %s", esp_err_to_name(err));
+    }
+    return ESP_OK;
 }
 
 static esp_err_t claw_session_mgr_load_mapping_locked(const char *chat_key,
@@ -385,6 +465,10 @@ static esp_err_t claw_session_mgr_load_mapping_locked(const char *chat_key,
         fclose(file);
         return ESP_FAIL;
     }
+    if (size == 0) {
+        fclose(file);
+        return claw_session_mgr_recover_blank_mapping(chat_key, out_map);
+    }
     if (fseek(file, 0, SEEK_SET) != 0) {
         fclose(file);
         return ESP_FAIL;
@@ -415,6 +499,7 @@ static esp_err_t claw_session_mgr_load_mapping_locked(const char *chat_key,
         return ESP_ERR_INVALID_RESPONSE;
     }
     strlcpy(out_map->chat_key, item->valuestring, sizeof(out_map->chat_key));
+    out_map->legacy_history = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "legacy_history"));
 
     item = cJSON_GetObjectItemCaseSensitive(root, "current_alias");
     if (!cJSON_IsString(item) || !claw_session_mgr_alias_is_valid(item->valuestring)) {
@@ -499,7 +584,7 @@ static esp_err_t claw_session_mgr_build_default_alias(const claw_session_mgr_ali
     return ESP_ERR_NO_MEM;
 }
 
-static esp_err_t claw_session_mgr_build_alias_session_id(const char *chat_key,
+static esp_err_t claw_session_mgr_build_alias_session_id(const char *chat_key, bool legacy,
                                                          const char *alias,
                                                          char *buf,
                                                          size_t buf_size,
@@ -511,7 +596,8 @@ static esp_err_t claw_session_mgr_build_alias_session_id(const char *chat_key,
         return ESP_ERR_INVALID_ARG;
     }
 
-    written = snprintf(buf, buf_size, "%s:%s", chat_key, alias);
+    written = legacy ? snprintf(buf, buf_size, "%s", chat_key) :
+                       snprintf(buf, buf_size, "%s:%s", chat_key, alias);
     if (written < 0 || (size_t)written >= buf_size) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -520,6 +606,13 @@ static esp_err_t claw_session_mgr_build_alias_session_id(const char *chat_key,
     }
 
     return ESP_OK;
+}
+
+esp_err_t claw_session_mgr_format_mapped_id(const claw_session_mgr_alias_map_t *map, const char *alias,
+                                            char *buf, size_t buf_size, size_t *out_len)
+{
+    bool legacy = map->legacy_history && strcmp(alias, CLAW_SESSION_MGR_LEGACY_ALIAS) == 0;
+    return claw_session_mgr_build_alias_session_id(map->chat_key, legacy, alias, buf, buf_size, out_len);
 }
 
 static esp_err_t claw_session_mgr_build_current_session_id_locked(uint32_t agent_id,
@@ -542,14 +635,14 @@ static esp_err_t claw_session_mgr_build_current_session_id_locked(uint32_t agent
     err = create_mapping ? claw_session_mgr_load_or_init_mapping_locked(chat_key, &map)
                          : claw_session_mgr_load_mapping_locked(chat_key, &map);
     if (!create_mapping && err == ESP_ERR_NOT_FOUND) {
-        return claw_session_mgr_build_alias_session_id(chat_key, CLAW_SESSION_MGR_DEFAULT_ALIAS,
+        return claw_session_mgr_build_alias_session_id(chat_key, false, CLAW_SESSION_MGR_DEFAULT_ALIAS,
                                                        buf, buf_size, out_len);
     }
     if (err != ESP_OK) {
         return err;
     }
 
-    return claw_session_mgr_build_alias_session_id(chat_key, map.current_alias, buf, buf_size, out_len);
+    return claw_session_mgr_format_mapped_id(&map, map.current_alias, buf, buf_size, out_len);
 }
 
 static const char *claw_session_mgr_event_key(const claw_session_build_context_t *ctx)
@@ -1323,8 +1416,7 @@ esp_err_t claw_session_mgr_resolve_chat_session_id(uint32_t agent_id,
         err = ESP_ERR_NOT_FOUND;
     }
     if (err == ESP_OK) {
-        err = claw_session_mgr_build_alias_session_id(chat_key, alias, buf,
-                                                      buf_size, out_len);
+        err = claw_session_mgr_format_mapped_id(&map, alias, buf, buf_size, out_len);
     }
     xSemaphoreGiveRecursive(s_session_mgr.mutex);
 
@@ -1424,7 +1516,7 @@ esp_err_t claw_session_mgr_delete_chat_session(uint32_t agent_id,
         }
     }
     if (err == ESP_OK) {
-        err = claw_session_mgr_build_alias_session_id(chat_key, alias, session_id, sizeof(session_id), NULL);
+        err = claw_session_mgr_format_mapped_id(&map, alias, session_id, sizeof(session_id), NULL);
     }
     if (err == ESP_OK) {
         err = s_session_mgr.delete_session(session_id, &deleted_any, s_session_mgr.delete_session_ctx);
@@ -1438,6 +1530,7 @@ esp_err_t claw_session_mgr_delete_chat_session(uint32_t agent_id,
         }
         map.session_count--;
         map.sessions[map.session_count][0] = '\0';
+        if (strcmp(alias, CLAW_SESSION_MGR_LEGACY_ALIAS) == 0) map.legacy_history = false;
         err = claw_session_mgr_write_mapping_locked(&map);
     }
     xSemaphoreGiveRecursive(s_session_mgr.mutex);

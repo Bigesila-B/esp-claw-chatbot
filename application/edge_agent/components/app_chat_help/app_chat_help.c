@@ -32,6 +32,7 @@
 #include "token_usage.h"
 
 #define HELP_COMMAND       "/help"
+#define NEW_COMMAND        "/new"
 #define RETRY_COMMAND      "/retry"
 #define HELP_REPLY_TITLE   "ESP-Claw /help\n"
 #define HELP_PAGE_SIZE     1400
@@ -199,6 +200,13 @@ static void visit_commands(const claw_event_t *event, help_command_visitor_t vis
     }, ctx)) {
         return;
     }
+    if (command_cap_ready("session_command") && !visit(&(help_command_t) {
+        .command = NEW_COMMAND,
+        .description = "Start a new session and keep the previous chat history",
+        .description_zh = "开启新会话，保留旧聊天记录",
+    }, ctx)) {
+        return;
+    }
 #if CONFIG_APP_CLAW_CAP_MEMORY
     if (!visit(&(help_command_t) {
         .command = RETRY_COMMAND,
@@ -225,6 +233,7 @@ static void visit_commands(const claw_event_t *event, help_command_visitor_t vis
     for (size_t i = 0; i < count; ++i) {
         const claw_event_router_rule_t *rule = &rules[i];
         if (!rule_available(rule, event) || strcmp(rule->match.text, HELP_COMMAND) == 0 ||
+                strcmp(rule->match.text, NEW_COMMAND) == 0 ||
                 strcmp(rule->match.text, STICKER_COMMAND) == 0) {
             continue;
         }
@@ -607,7 +616,8 @@ static esp_err_t retry_last_text(const claw_event_t *event)
     if (role && strcmp(role, "assistant") == 0) {
         const char *answer = cJSON_GetStringValue(cJSON_GetObjectItem(last, "text"));
         if (answer && answer[0] && !cJSON_IsTrue(cJSON_GetObjectItem(last, "error"))) {
-            notice = answer;
+            notice = claw_core_is_text_tool_call(answer) ?
+                     claw_core_chat_error("Text retry cannot execute tools") : answer;
             goto finish;
         }
         last = cJSON_GetArrayItem(messages, --index);
@@ -789,6 +799,18 @@ static bool handle_chat_command(const claw_event_t *event, esp_err_t *out_status
     }
     while (isspace((unsigned char)*text)) {
         ++text;
+    }
+    if (trimmed_length(text) == sizeof(NEW_COMMAND) - 1 &&
+            strncmp(text, NEW_COMMAND, sizeof(NEW_COMMAND) - 1) == 0 &&
+            command_cap_ready("session_command")) {
+        claw_cap_call_context_t context = {
+            .caller = CLAW_CAP_CALLER_SYSTEM, .source_cap = "claw_event_router",
+            .channel = event->source_channel, .chat_id = event->chat_id,
+        };
+        char reply[128] = {0};
+        esp_err_t err = claw_cap_call("session_command", "{\"command\":\"new\"}", &context, reply, sizeof(reply));
+        *out_status = claw_event_router_reply(event, err == ESP_OK && reply[0] ? reply : "创建新会话失败，请稍后重试。");
+        return true;
     }
 #if CONFIG_APP_CLAW_CAP_MEMORY
     if (trimmed_length(text) == sizeof(RETRY_COMMAND) - 1 &&

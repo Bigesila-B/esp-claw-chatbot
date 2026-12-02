@@ -14,8 +14,6 @@
 #include "claw_cap.h"
 #include "claw_skill.h"
 
-#define SKILL_UPLOAD_PREFIX "/.skill-import-"
-#define SKILL_UPLOAD_ID_LEN 16
 #define SKILL_INSTALL_ROOT "/skills"
 
 typedef struct {
@@ -58,8 +56,8 @@ static esp_err_t catalog_add_skill(const claw_skill_catalog_entry_t *entry, void
 
 static esp_err_t skill_install_from_staging(const char *upload_id, const char *skill_id, skill_install_paths_t *paths)
 {
-    char staging_rel[sizeof(SKILL_UPLOAD_PREFIX) + SKILL_UPLOAD_ID_LEN];
-    snprintf(staging_rel, sizeof(staging_rel), SKILL_UPLOAD_PREFIX "%s", upload_id);
+    char staging_rel[sizeof(HTTP_SKILL_IMPORT_PREFIX) + HTTP_SKILL_IMPORT_ID_LEN];
+    snprintf(staging_rel, sizeof(staging_rel), HTTP_SKILL_IMPORT_PREFIX "%s", upload_id);
     if (http_server_resolve_storage_path(staging_rel, paths->staging, sizeof(paths->staging)) != ESP_OK ||
             http_server_resolve_storage_path(SKILL_INSTALL_ROOT, paths->target, sizeof(paths->target)) != ESP_OK ||
             snprintf(paths->source, sizeof(paths->source), "%s/%s/SKILL.md", paths->staging, skill_id) >= (int)sizeof(paths->source)) {
@@ -89,10 +87,11 @@ static esp_err_t skill_install_from_staging(const char *upload_id, const char *s
         return err;
     }
 
+    if (!http_server_skill_import_installing(paths->staging, skill_id)) return ESP_FAIL;
     if (rename(paths->source, paths->target) != 0) {
         return errno == EEXIST ? ESP_ERR_INVALID_STATE : ESP_FAIL;
     }
-    (void)rmdir(paths->staging);
+    http_server_skill_import_done(upload_id);
     return ESP_OK;
 }
 
@@ -105,10 +104,15 @@ static esp_err_t skill_catalog_install_handler(httpd_req_t *req)
     const char *upload_id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "upload_id"));
     const char *skill_id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "skill_id"));
     esp_err_t err = ESP_ERR_INVALID_ARG;
-    if (upload_id && strspn(upload_id, "0123456789abcdef") == SKILL_UPLOAD_ID_LEN &&
-            upload_id[SKILL_UPLOAD_ID_LEN] == '\0' && skill_id && *skill_id &&
+    if (upload_id && strlen(upload_id) == HTTP_SKILL_IMPORT_ID_LEN &&
+            strspn(upload_id, "0123456789abcdef") == HTTP_SKILL_IMPORT_ID_LEN && skill_id && *skill_id &&
             skill_id[0] != ' ' && skill_id[strlen(skill_id) - 1] != ' ' && skill_id[strlen(skill_id) - 1] != '.' &&
             !strstr(skill_id, "..") && !strpbrk(skill_id, "/\\:\"<>|?*")) {
+        if (!http_server_skill_import_touch(upload_id)) {
+            cJSON_Delete(root);
+            httpd_resp_set_status(req, "410 Gone");
+            return httpd_resp_sendstr(req, "skill_upload_expired");
+        }
         skill_install_paths_t *paths = malloc(sizeof(*paths));
         err = paths ? skill_install_from_staging(upload_id, skill_id, paths) : ESP_ERR_NO_MEM;
         free(paths);

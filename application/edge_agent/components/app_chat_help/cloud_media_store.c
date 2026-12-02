@@ -159,6 +159,11 @@ static bool valid_name(const char *name)
     return true;
 }
 
+bool app_cloud_media_tts_default_valid(const char *selection)
+{
+    return selection && (!*selection || strcmp(selection, CLOUD_MEDIA_OFFLINE_TTS) == 0 || valid_name(selection));
+}
+
 static int find_profile(const cJSON *profiles, const char *name)
 {
     int index = 0;

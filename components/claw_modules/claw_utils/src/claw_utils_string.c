@@ -5,6 +5,8 @@
  */
 #include "claw_utils_string.h"
 
+#include <ctype.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +55,23 @@ char *claw_utils_string_dup_printf(const char *fmt, ...)
     buf = claw_utils_string_dup_vprintf(fmt, args);
     va_end(args);
     return buf;
+}
+
+char *claw_utils_session_log_path_dup(const char *root, const char *session_id)
+{
+    char safe_id[25] = {0};
+    uint32_t hash = 2166136261u;
+    size_t used = 0;
+    const unsigned char *p = (const unsigned char *)session_id;
+
+    for (; p && *p; ++p) {
+        if (used < sizeof(safe_id) - 1) {
+            safe_id[used++] = isalnum(*p) || *p == '-' || *p == '_' ? *p : '_';
+        }
+        hash = (hash ^ *p) * 16777619u;
+    }
+    return claw_utils_string_dup_printf("%s/s_%s_%08" PRIx32 ".log", root,
+                                        safe_id[0] ? safe_id : "default", hash);
 }
 
 size_t claw_utils_utf8_prefix_len(const char *text, size_t max_bytes)

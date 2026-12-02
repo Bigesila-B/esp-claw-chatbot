@@ -1,10 +1,20 @@
 cmake_minimum_required(VERSION 3.16)
 
 include("${CMAKE_SOURCE_DIR}/tools/cmake/esp_idf_patch.cmake")
+set(EDGE_AGENT_LINGTTS_SDK "" CACHE PATH "Extracted LingTTS 0.2.0-rc2 community SDK (optional)")
+if(EDGE_AGENT_LINGTTS_SDK AND NOT SDKCONFIG)
+    set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig")
+endif()
 include("${CMAKE_SOURCE_DIR}/tools/cmake/flash_partition_defaults.cmake")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(edge_agent VERSION 0.1.0)
+
+if(EDGE_AGENT_LINGTTS_SDK AND
+   (NOT IDF_TARGET STREQUAL "esp32s3" OR NOT CONFIG_ESPTOOLPY_FLASHSIZE_16MB OR
+    NOT CONFIG_PARTITION_TABLE_CUSTOM_FILENAME STREQUAL "partitions_lingtts_16MB.csv"))
+    message(FATAL_ERROR "LingTTS requires ESP32-S3 with 16 MB Flash and partitions_lingtts_16MB.csv. Use a fresh, separate SDKCONFIG.")
+endif()
 
 set(EDGE_AGENT_FATFS_IMAGE_ROOT "${CMAKE_SOURCE_DIR}/fatfs_image")
 set(EDGE_AGENT_FATFS_SOURCE_ROOT "${EDGE_AGENT_FATFS_IMAGE_ROOT}/storage")
@@ -66,7 +76,8 @@ add_custom_target(edge_agent_prepare_system_fs_image ALL
 )
 
 fatfs_create_rawflash_image(system "${EDGE_AGENT_FATFS_SYSTEM_BUILD_ROOT}" FLASH_IN_PROJECT)
-fatfs_create_spiflash_image(storage "${EDGE_AGENT_FATFS_BUILD_ROOT}" FLASH_IN_PROJECT)
+# storage-flash is an explicit factory provisioning step. It overwrites user data.
+fatfs_create_spiflash_image(storage "${EDGE_AGENT_FATFS_BUILD_ROOT}")
 
 # Skill / Lua resources are now baked into the read-only system partition
 # so storage can be reformatted at runtime without losing them.

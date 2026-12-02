@@ -77,9 +77,41 @@ You can adjust compile-time default values through `menuconfig`:
 idf.py menuconfig
 ```
 
-3. Build and flash:
+3. Build and flash a new device.
 
 ```bash
 idf.py build
 idf.py flash monitor
 ```
+
+Use `idf.py storage-flash` on a new device if you want to install the sample files. This explicit target overwrites writable storage.
+
+### Update a device with existing data
+
+From `application/edge_agent`, build with the same board and partition layout already installed on the device.
+
+```bash
+idf.py -B build build
+python tools/flash_update.py --build-dir build --port COM3
+```
+
+The updater compares the installed and built partition tables before it writes the app. It preserves NVS, chat history, and installed voice models. Add `--with-system` when updating bundled skills or other read-only system files. On a device with multiple app slots, provide its currently active `--app-slot` (for example, `ota_0`). Use `--check-only` to confirm the plan before writing.
+
+The updater stops on any layout mismatch. To switch layouts, first back up the device and check that its data fits the new storage partition before reprovisioning and restoring it.
+
+## Optional LingTTS offline speech
+
+The LingTTS build target is intended for an ESP32-S3 with 16 MiB Flash. Download and extract the [LingTTS 0.2.0-rc2 community SDK](https://github.com/LingCoreX-AI/LingTTS/releases/tag/v0.2.0-rc2), then generate the board support and build the Web UI as usual. From `application/edge_agent` build the optional firmware with a separate config:
+
+```bash
+idf.py -B build-lingtts -D SDKCONFIG=build-lingtts/sdkconfig \
+  -D EDGE_AGENT_LINGTTS_SDK=/absolute/path/to/lingtts-sdk-0.2.0-rc2-community build
+```
+
+The 16 MiB LingTTS layout keeps the 8 MiB layout's partition addresses and adds a 3 MiB slot in the upper half of Flash. The standard 16 MiB layout has a different storage address and a larger storage partition. Use the update tool for an existing LingTTS installation and follow the backup and migration procedure when switching layouts.
+
+Open **Model configuration → Cloud image and speech models → Offline speech**. Select a voice and choose **Download and install on device** once the ESP32 has internet access over Wi-Fi. The device tries the GH-Proxy download mirrors before the official GitHub link. It resumes interrupted transfers across sources that return the expected byte range. The device checks the model and dictionary against the official SHA-256 digest before activation. For manual installation, import the SDK archive for Mandarin voice A, or select both the SDK and official voice B archives for voice B. Both use the SDK's compact dictionary. When using the ESP hotspot, you can copy the download address, download with an internet connection, then reconnect to the hotspot and import from your browser. Uninstall the current voice before switching.
+
+Use **Default TTS** on that page to switch `/tts` and automatic voice replies between LingTTS and any enabled cloud speech profile. **Automatic** prefers LingTTS and uses the first enabled cloud speech profile when no offline voice is installed. LingTTS synthesizes offline and limits each WAV to 256 KiB of PCM (about eight seconds). The model and dictionary are mapped from Flash.
+
+LingTTS core resources use the [LingTTS Community License 1.0](https://github.com/LingCoreX-AI/LingTTS/blob/main/licenses/LingTTS-Community-License-1.0.md). Keep the SDK license and third-party notices with any permitted firmware distribution.

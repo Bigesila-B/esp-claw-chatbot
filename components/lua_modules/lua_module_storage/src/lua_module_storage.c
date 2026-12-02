@@ -161,7 +161,9 @@ static int lua_module_storage_write_file(lua_State *L)
         return luaL_error(L, "short write to %s", path);
     }
 
-    fclose(file);
+    if (fclose(file) != 0) {
+        return luaL_error(L, "could not finish writing %s: %s", path, strerror(errno));
+    }
     lua_pushboolean(L, 1);
     return 1;
 }

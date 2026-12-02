@@ -4,6 +4,7 @@
 #include "app_cloud_media.h"
 
 #define CLOUD_MEDIA_NAME_MAX 48
+#define CLOUD_MEDIA_OFFLINE_TTS "@lingtts"
 #define CLOUD_MEDIA_INPUT_MAX 4096
 #define CLOUD_MEDIA_AUDIO_MAX (512 * 1024)
 #define CLOUD_MEDIA_URL_MAX 1500

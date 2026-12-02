@@ -12,6 +12,7 @@ idf_component_register(
     REQUIRES
         claw_cap
     PRIV_REQUIRES
+        claw_utils
         esp_http_client
         esp_timer
         http_parser

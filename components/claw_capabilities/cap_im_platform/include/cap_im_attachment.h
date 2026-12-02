@@ -30,6 +30,8 @@ typedef struct {
     int64_t saved_at_ms;
 } cap_im_attachment_payload_config_t;
 
+typedef bool (*cap_im_attachment_active_fn)(const void *context);
+
 const char *cap_im_attachment_ext_from_mime(const char *mime);
 const char *cap_im_attachment_guess_extension(const char *path_or_url,
                                               const char *original_filename,
@@ -54,6 +56,13 @@ esp_err_t cap_im_attachment_download_url_to_file(const char *log_tag,
                                                  const char *dest_path,
                                                  size_t max_bytes,
                                                  size_t *out_bytes);
+esp_err_t cap_im_attachment_download_url_if_active(const char *log_tag,
+                                                   const char *url,
+                                                   const char *dest_path,
+                                                   size_t max_bytes,
+                                                   size_t *out_bytes,
+                                                   cap_im_attachment_active_fn is_active,
+                                                   const void *context);
 esp_err_t cap_im_attachment_save_buffer_to_file(const char *log_tag,
                                                 const char *dest_path,
                                                 const unsigned char *buf,

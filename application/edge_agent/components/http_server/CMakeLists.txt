@@ -42,7 +42,7 @@ set(http_server_requires
 )
 
 if(CONFIG_APP_CLAW_CAP_SKILL_MGR)
-    list(APPEND http_server_requires claw_skill)
+    list(APPEND http_server_requires claw_skill esp_timer)
 endif()
 
 if(CONFIG_APP_CLAW_LUA_MODULE_HTTP_SERVER)

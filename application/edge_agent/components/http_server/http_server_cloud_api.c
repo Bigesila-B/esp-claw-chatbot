@@ -8,6 +8,13 @@
 #include "app_cloud_media.h"
 #include "claw_event_router.h"
 #include "sdkconfig.h"
+#ifdef EDGE_AGENT_LINGTTS
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include "app_lingtts.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 #if CONFIG_APP_CLAW_CAP_SCHEDULER
 #include <time.h>
@@ -52,6 +59,123 @@ static esp_err_t media_handler(httpd_req_t *req)
     cJSON_Delete(body);
     return mutation_result(req, err);
 }
+
+#ifdef EDGE_AGENT_LINGTTS
+typedef struct {
+    httpd_req_t *req;
+    unsigned voice; /* Zero requests removal. */
+} lingtts_mutation_t;
+
+static atomic_bool s_lingtts_mutating;
+
+static int receive_voice(void *ctx, void *buffer, size_t length)
+{
+    return httpd_req_recv(ctx, buffer, length);
+}
+
+static void finish_lingtts_mutation(httpd_req_t *req, bool failed)
+{
+    if (failed && req->content_len) {
+        int fd = httpd_req_to_sockfd(req);
+        if (fd >= 0 && shutdown(fd, SHUT_RD) == 0) {
+            char discarded[64];
+            /* Discard bytes the HTTP parser already buffered. The socket cannot receive more. */
+            while (httpd_req_recv(req, discarded, sizeof(discarded)) > 0) {}
+        }
+    }
+    httpd_req_async_handler_complete(req);
+}
+
+static void lingtts_mutation_task(void *arg)
+{
+    lingtts_mutation_t *job = arg;
+    httpd_req_t *req = job->req;
+    esp_err_t err = job->voice ? app_lingtts_install(job->voice, req->content_len, receive_voice, req) :
+                                app_lingtts_remove();
+    if (err != ESP_OK && req->content_len) httpd_resp_set_hdr(req, "Connection", "close");
+    if (err == ESP_ERR_INVALID_STATE) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Uninstall the current voice first, or try again when synthesis has finished");
+    } else if (err == ESP_ERR_INVALID_CRC) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "The uploaded file does not match the selected official voice");
+    } else {
+        mutation_result(req, err);
+    }
+    finish_lingtts_mutation(req, err != ESP_OK);
+    free(job);
+    atomic_store(&s_lingtts_mutating, false);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t queue_lingtts_mutation(httpd_req_t *req, unsigned voice)
+{
+    lingtts_mutation_t *job = calloc(1, sizeof(*job));
+    if (!job || httpd_req_async_handler_begin(req, &job->req) != ESP_OK) {
+        free(job);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    job->voice = voice;
+    atomic_store(&s_lingtts_mutating, true);
+    if (xTaskCreate(lingtts_mutation_task, "lingtts_write", 4096, job, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+        httpd_resp_set_hdr(job->req, "Connection", "close");
+        httpd_resp_send_500(job->req);
+        finish_lingtts_mutation(job->req, true);
+        free(job);
+        atomic_store(&s_lingtts_mutating, false);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t reject_lingtts(httpd_req_t *req, httpd_err_code_t code, const char *message)
+{
+    if (req->content_len) httpd_resp_set_hdr(req, "Connection", "close");
+    esp_err_t err = httpd_resp_send_err(req, code, message);
+    return req->content_len ? ESP_FAIL : err;
+}
+
+static esp_err_t lingtts_handler(httpd_req_t *req)
+{
+    if (!app_lingtts_available()) return reject_lingtts(req, HTTPD_404_NOT_FOUND, "LingTTS partition unavailable");
+    if (req->method == HTTP_GET) {
+        cJSON *status = cJSON_CreateObject();
+        esp_err_t download = app_lingtts_download_status();
+        if (!cJSON_AddNumberToObject(status, "voice", app_lingtts_voice()) ||
+                !cJSON_AddBoolToObject(status, "downloading", download == ESP_ERR_NOT_FINISHED) ||
+                (download != ESP_OK && download != ESP_ERR_NOT_FINISHED &&
+                 !cJSON_AddStringToObject(status, "download_error", esp_err_to_name(download)))) {
+            cJSON_Delete(status);
+            return httpd_resp_send_500(req);
+        }
+        return http_server_send_json_response(req, status);
+    }
+    char content_type[32];
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
+            strcmp(content_type, "application/octet-stream")) {
+        return reject_lingtts(req, HTTPD_400_BAD_REQUEST, "Expected application/octet-stream");
+    }
+    char voice[8];
+    if (http_server_query_get(req, "voice", voice, sizeof(voice)) != ESP_OK) {
+        return reject_lingtts(req, HTTPD_400_BAD_REQUEST, "Missing voice");
+    }
+    if (atomic_load(&s_lingtts_mutating) || app_lingtts_download_status() == ESP_ERR_NOT_FINISHED) {
+        httpd_resp_set_status(req, "409 Conflict");
+        if (req->content_len) httpd_resp_set_hdr(req, "Connection", "close");
+        esp_err_t err = httpd_resp_sendstr(req, "A LingTTS operation is already running");
+        return req->content_len ? ESP_FAIL : err;
+    }
+    if (!strcmp(voice, "remove") && req->content_len == 0) return queue_lingtts_mutation(req, 0);
+    if ((voice[0] != '1' && voice[0] != '2') || voice[1]) {
+        return reject_lingtts(req, HTTPD_400_BAD_REQUEST, "Invalid voice");
+    }
+    if (req->content_len == 0) {
+        char download[2];
+        if (http_server_query_get(req, "download", download, sizeof(download)) != ESP_OK ||
+                strcmp(download, "1")) return mutation_result(req, ESP_ERR_INVALID_ARG);
+        return mutation_result(req, app_lingtts_download(voice[0] - '0'));
+    }
+    return queue_lingtts_mutation(req, voice[0] - '0');
+}
+#endif
 
 #if CONFIG_APP_CLAW_CAP_SCHEDULER
 #define WEB_REMINDER_PREFIX "web_reminder_"
@@ -162,6 +286,10 @@ esp_err_t http_server_register_cloud_routes(httpd_handle_t server)
     static const httpd_uri_t routes[] = {
         { .uri = "/api/media-models", .method = HTTP_GET, .handler = media_handler },
         { .uri = "/api/media-models", .method = HTTP_POST, .handler = media_handler },
+#ifdef EDGE_AGENT_LINGTTS
+        { .uri = "/api/lingtts", .method = HTTP_GET, .handler = lingtts_handler },
+        { .uri = "/api/lingtts", .method = HTTP_POST, .handler = lingtts_handler },
+#endif
 #if CONFIG_APP_CLAW_CAP_SCHEDULER
         { .uri = "/api/schedules", .method = HTTP_GET, .handler = schedule_handler },
         { .uri = "/api/schedules", .method = HTTP_POST, .handler = schedule_handler },

@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "cJSON.h"
 #include "claw_agent_mgr.h"
@@ -99,6 +100,7 @@ static esp_err_t claw_event_router_load_rules_from_file(const char *path,
                                                         size_t *out_rule_count,
                                                         cJSON **out_root);
 static esp_err_t claw_event_router_write_rules_json_file(const char *path, const char *json);
+/* The caller holds the router mutex through the read, update and commit. */
 static esp_err_t claw_event_router_commit_rules(cJSON *root,
                                                 claw_event_router_rule_t *new_rules,
                                                 size_t new_rule_count);
@@ -433,7 +435,25 @@ static esp_err_t claw_event_router_read_file(const char *path, char **out_buf)
 
     file = fopen(path, "rb");
     if (!file) {
-        return ESP_ERR_NOT_FOUND;
+        if (errno != ENOENT) {
+            return ESP_FAIL;
+        }
+        char *backup = malloc(strlen(path) + sizeof(".bak"));
+        if (!backup) {
+            return ESP_ERR_NO_MEM;
+        }
+        sprintf(backup, "%s.bak", path);
+        int restored = rename(backup, path);
+        int restore_errno = errno;
+        free(backup);
+        if (restored != 0) {
+            return restore_errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+        }
+        file = fopen(path, "rb");
+        if (!file) {
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "Recovered router rules from backup");
     }
     if (fseek(file, 0, SEEK_END) != 0) {
         fclose(file);
@@ -1057,10 +1077,6 @@ static esp_err_t claw_event_router_load_rules_from_file(const char *path,
 
 static esp_err_t claw_event_router_write_rules_json_file(const char *path, const char *json)
 {
-    char temp_path[224];
-    FILE *file = NULL;
-    size_t json_len = 0;
-
     if (!path || !path[0] || !json) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1068,32 +1084,30 @@ static esp_err_t claw_event_router_write_rules_json_file(const char *path, const
         return ESP_FAIL;
     }
 
-    snprintf(temp_path, sizeof(temp_path), "%s.tmp", path);
-    file = fopen(temp_path, "wb");
+    char *temp_path = malloc(strlen(path) + sizeof(".tmp"));
+    if (!temp_path) {
+        return ESP_ERR_NO_MEM;
+    }
+    sprintf(temp_path, "%s.tmp", path);
+    FILE *file = fopen(temp_path, "wb");
     if (!file) {
-        ESP_LOGE(TAG, "Failed to open temp rules file %s errno=%d", temp_path, errno);
-        return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+        int open_errno = errno;
+        ESP_LOGE(TAG, "Failed to open temp rules file %s errno=%d", temp_path, open_errno);
+        free(temp_path);
+        return open_errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
-
-    json_len = strlen(json);
-    if ((json_len > 0 && fwrite(json, 1, json_len, file) != json_len) || fflush(file) != 0) {
-        fclose(file);
+    size_t json_len = strlen(json);
+    bool written = fwrite(json, 1, json_len, file) == json_len &&
+                   fflush(file) == 0 && fsync(fileno(file)) == 0;
+    if (fclose(file) != 0) {
+        written = false;
+    }
+    esp_err_t err = written ? claw_session_file_replace(temp_path, path) : ESP_FAIL;
+    if (err != ESP_OK) {
         remove(temp_path);
-        ESP_LOGE(TAG, "Failed to write temp rules file %s errno=%d", temp_path, errno);
-        return ESP_FAIL;
     }
-    fclose(file);
-
-    if (remove(path) != 0 && errno != ENOENT) {
-        remove(temp_path);
-        return ESP_FAIL;
-    }
-    if (rename(temp_path, path) != 0) {
-        remove(temp_path);
-        ESP_LOGE(TAG, "Failed to rename %s to %s errno=%d", temp_path, path, errno);
-        return ESP_FAIL;
-    }
-    return ESP_OK;
+    free(temp_path);
+    return err;
 }
 
 static esp_err_t claw_event_router_commit_rules(cJSON *root,
@@ -1123,11 +1137,9 @@ static esp_err_t claw_event_router_commit_rules(cJSON *root,
         return err;
     }
 
-    claw_event_router_lock();
     claw_event_router_free_rules(s_runtime->rules, s_runtime->rule_count);
     s_runtime->rules = new_rules;
     s_runtime->rule_count = new_rule_count;
-    claw_event_router_unlock();
     return ESP_OK;
 }
 
@@ -2520,15 +2532,16 @@ esp_err_t claw_event_router_reload(void)
         return ESP_ERR_INVALID_STATE;
     }
 
+    claw_event_router_lock();
     err = claw_event_router_load_rules_from_file(s_runtime->rules_path,
                                                  &new_rules,
                                                  &new_rule_count,
                                                  NULL);
     if (err != ESP_OK) {
+        claw_event_router_unlock();
         return err;
     }
 
-    claw_event_router_lock();
     claw_event_router_free_rules(s_runtime->rules, s_runtime->rule_count);
     s_runtime->rules = new_rules;
     s_runtime->rule_count = new_rule_count;
@@ -2753,10 +2766,10 @@ esp_err_t claw_event_router_list_rules(claw_event_router_rule_t **out_rules,
         return ESP_ERR_INVALID_STATE;
     }
 
-    return claw_event_router_load_rules_from_file(s_runtime->rules_path,
-                                                  out_rules,
-                                                  out_rule_count,
-                                                  NULL);
+    claw_event_router_lock();
+    esp_err_t err = claw_event_router_load_rules_from_file(s_runtime->rules_path, out_rules, out_rule_count, NULL);
+    claw_event_router_unlock();
+    return err;
 }
 
 esp_err_t claw_event_router_get_rule(const char *id, claw_event_router_rule_t *out_rule)
@@ -2801,42 +2814,49 @@ esp_err_t claw_event_router_add_rule(const claw_event_router_rule_t *rule)
         return (s_runtime && s_runtime->initialized) ? ESP_ERR_INVALID_ARG : ESP_ERR_INVALID_STATE;
     }
 
+    claw_event_router_lock();
     err = claw_event_router_load_rules_from_file(s_runtime->rules_path,
                                                  &loaded_rules,
                                                  &old_rule_count,
                                                  &root);
     if (err != ESP_OK) {
-        return err;
+        goto cleanup;
     }
     if (old_rule_count >= s_runtime->max_rules) {
-        cJSON_Delete(root);
-        claw_event_router_free_rule_list(loaded_rules, old_rule_count);
-        return ESP_ERR_INVALID_SIZE;
+        err = ESP_ERR_INVALID_SIZE;
+        goto cleanup;
     }
     for (size_t i = 0; i < old_rule_count; i++) {
         if (strcmp(loaded_rules[i].id, rule->id) == 0) {
-            cJSON_Delete(root);
-            claw_event_router_free_rule_list(loaded_rules, old_rule_count);
-            return ESP_ERR_INVALID_STATE;
+            err = ESP_ERR_INVALID_STATE;
+            goto cleanup;
         }
     }
+    claw_event_router_free_rule_list(loaded_rules, old_rule_count);
+    loaded_rules = NULL;
 
     rule_json = claw_event_router_rule_to_json(rule);
     if (!rule_json) {
-        cJSON_Delete(root);
-        claw_event_router_free_rule_list(loaded_rules, old_rule_count);
-        return ESP_ERR_INVALID_ARG;
+        err = ESP_ERR_INVALID_ARG;
+        goto cleanup;
     }
-    cJSON_InsertItemInArray(root, 0, rule_json);
-    claw_event_router_free_rule_list(loaded_rules, old_rule_count);
+    if (!cJSON_InsertItemInArray(root, 0, rule_json)) {
+        cJSON_Delete(rule_json);
+        err = ESP_ERR_NO_MEM;
+        goto cleanup;
+    }
 
     err = claw_event_router_load_rules_from_root(root, &new_rules, &new_rule_count);
-    if (err != ESP_OK) {
-        cJSON_Delete(root);
-        return err;
+    if (err == ESP_OK) {
+        err = claw_event_router_commit_rules(root, new_rules, new_rule_count);
+        root = NULL;
     }
 
-    return claw_event_router_commit_rules(root, new_rules, new_rule_count);
+cleanup:
+    cJSON_Delete(root);
+    claw_event_router_free_rule_list(loaded_rules, old_rule_count);
+    claw_event_router_unlock();
+    return err;
 }
 
 esp_err_t claw_event_router_update_rule(const claw_event_router_rule_t *rule)
@@ -2855,41 +2875,48 @@ esp_err_t claw_event_router_update_rule(const claw_event_router_rule_t *rule)
         return (s_runtime && s_runtime->initialized) ? ESP_ERR_INVALID_ARG : ESP_ERR_INVALID_STATE;
     }
 
+    claw_event_router_lock();
     err = claw_event_router_load_rules_from_file(s_runtime->rules_path,
                                                  &loaded_rules,
                                                  &old_rule_count,
                                                  &root);
     if (err != ESP_OK) {
-        return err;
+        goto cleanup;
     }
+    claw_event_router_free_rule_list(loaded_rules, old_rule_count);
 
     cJSON_ArrayForEach(old_item, root) {
         const char *rule_id = cJSON_GetStringValue(cJSON_GetObjectItem(old_item, "id"));
         if (rule_id && strcmp(rule_id, rule->id) == 0) {
             rule_json = claw_event_router_rule_to_json(rule);
             if (!rule_json) {
-                cJSON_Delete(root);
-                claw_event_router_free_rule_list(loaded_rules, old_rule_count);
-                return ESP_ERR_INVALID_ARG;
+                err = ESP_ERR_INVALID_ARG;
+                goto cleanup;
             }
-            cJSON_ReplaceItemViaPointer(root, old_item, rule_json);
+            if (!cJSON_ReplaceItemViaPointer(root, old_item, rule_json)) {
+                cJSON_Delete(rule_json);
+                err = ESP_ERR_NO_MEM;
+                goto cleanup;
+            }
             found = true;
             break;
         }
     }
-    claw_event_router_free_rule_list(loaded_rules, old_rule_count);
     if (!found) {
-        cJSON_Delete(root);
-        return ESP_ERR_NOT_FOUND;
+        err = ESP_ERR_NOT_FOUND;
+        goto cleanup;
     }
 
     err = claw_event_router_load_rules_from_root(root, &new_rules, &new_rule_count);
-    if (err != ESP_OK) {
-        cJSON_Delete(root);
-        return err;
+    if (err == ESP_OK) {
+        err = claw_event_router_commit_rules(root, new_rules, new_rule_count);
+        root = NULL;
     }
 
-    return claw_event_router_commit_rules(root, new_rules, new_rule_count);
+cleanup:
+    cJSON_Delete(root);
+    claw_event_router_unlock();
+    return err;
 }
 
 esp_err_t claw_event_router_delete_rule(const char *id)
@@ -2906,12 +2933,13 @@ esp_err_t claw_event_router_delete_rule(const char *id)
         return (s_runtime && s_runtime->initialized) ? ESP_ERR_INVALID_ARG : ESP_ERR_INVALID_STATE;
     }
 
+    claw_event_router_lock();
     err = claw_event_router_load_rules_from_file(s_runtime->rules_path,
                                                  &loaded_rules,
                                                  &old_rule_count,
                                                  &root);
     if (err != ESP_OK) {
-        return err;
+        goto cleanup;
     }
     claw_event_router_free_rule_list(loaded_rules, old_rule_count);
 
@@ -2926,17 +2954,20 @@ esp_err_t claw_event_router_delete_rule(const char *id)
         }
     }
     if (!found) {
-        cJSON_Delete(root);
-        return ESP_ERR_NOT_FOUND;
+        err = ESP_ERR_NOT_FOUND;
+        goto cleanup;
     }
 
     err = claw_event_router_load_rules_from_root(root, &new_rules, &new_rule_count);
-    if (err != ESP_OK) {
-        cJSON_Delete(root);
-        return err;
+    if (err == ESP_OK) {
+        err = claw_event_router_commit_rules(root, new_rules, new_rule_count);
+        root = NULL;
     }
 
-    return claw_event_router_commit_rules(root, new_rules, new_rule_count);
+cleanup:
+    cJSON_Delete(root);
+    claw_event_router_unlock();
+    return err;
 }
 
 esp_err_t claw_event_router_add_rule_json(const char *rule_json)
@@ -3001,7 +3032,9 @@ esp_err_t claw_event_router_list_rules_json(char *output, size_t output_size)
         return ESP_ERR_INVALID_STATE;
     }
 
+    claw_event_router_lock();
     err = claw_event_router_read_file(s_runtime->rules_path, &buf);
+    claw_event_router_unlock();
     if (err == ESP_ERR_NOT_FOUND) {
         strlcpy(output, "[]", output_size);
         return ESP_OK;

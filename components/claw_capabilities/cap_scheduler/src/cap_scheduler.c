@@ -383,44 +383,33 @@ static esp_err_t cap_scheduler_refresh_entry_locked(cap_scheduler_entry_t *entry
 static esp_err_t cap_scheduler_build_payload_json(const cap_scheduler_entry_t *entry,
                                                   int64_t planned_time_ms,
                                                   int64_t fire_time_ms,
-                                                  char *buf,
-                                                  size_t buf_size)
+                                                  char **out)
 {
     cJSON *root = NULL;
     cJSON *user_payload = NULL;
-    char *rendered = NULL;
-
-    if (!entry || !buf || buf_size == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
 
     root = cJSON_CreateObject();
     if (!root) {
         return ESP_ERR_NO_MEM;
     }
-    cJSON_AddStringToObject(root, "schedule_id", entry->item.id);
-    cJSON_AddNumberToObject(root, "planned_time_ms", (double)planned_time_ms);
-    cJSON_AddNumberToObject(root, "fire_time_ms", (double)fire_time_ms);
-    cJSON_AddStringToObject(root, "kind",
-                            entry->item.kind == CAP_SCHEDULER_ITEM_ONCE ? "once" :
-                            entry->item.kind == CAP_SCHEDULER_ITEM_INTERVAL ? "interval" : "cron");
-    cJSON_AddNumberToObject(root, "run_count", entry->run_count + 1);
-
     user_payload = cJSON_Parse(entry->item.payload_json[0] ? entry->item.payload_json : "{}");
     if (!user_payload) {
         user_payload = cJSON_CreateObject();
     }
-    cJSON_AddItemToObject(root, "user_payload", user_payload);
-
-    rendered = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!rendered) {
+    if (!cJSON_AddStringToObject(root, "schedule_id", entry->item.id) ||
+            !cJSON_AddNumberToObject(root, "planned_time_ms", (double)planned_time_ms) ||
+            !cJSON_AddNumberToObject(root, "fire_time_ms", (double)fire_time_ms) ||
+            !cJSON_AddStringToObject(root, "kind", cap_scheduler_kind_to_string_local(entry->item.kind)) ||
+            !cJSON_AddNumberToObject(root, "run_count", entry->run_count + 1) ||
+            !cJSON_AddItemToObject(root, "user_payload", user_payload)) {
+        cJSON_Delete(user_payload);
+        cJSON_Delete(root);
         return ESP_ERR_NO_MEM;
     }
 
-    strlcpy(buf, rendered, buf_size);
-    free(rendered);
-    return ESP_OK;
+    *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return *out ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static esp_err_t cap_scheduler_publish_entry_locked(cap_scheduler_entry_t *entry,
@@ -428,7 +417,6 @@ static esp_err_t cap_scheduler_publish_entry_locked(cap_scheduler_entry_t *entry
                                                     int64_t now_ms)
 {
     claw_event_t event = {0};
-    char payload_json[CAP_SCHEDULER_PAYLOAD_LEN] = {0};
     esp_err_t err;
     esp_err_t publish_err;
     int64_t planned_time_ms;
@@ -448,8 +436,7 @@ static esp_err_t cap_scheduler_publish_entry_locked(cap_scheduler_entry_t *entry
     ESP_RETURN_ON_ERROR(cap_scheduler_build_payload_json(entry,
                                                          planned_time_ms,
                                                          now_ms,
-                                                         payload_json,
-                                                         sizeof(payload_json)),
+                                                         &event.payload_json),
                         TAG,
                         "Failed to build schedule payload");
 
@@ -464,13 +451,13 @@ static esp_err_t cap_scheduler_publish_entry_locked(cap_scheduler_entry_t *entry
     strlcpy(event.content_type, entry->item.content_type, sizeof(event.content_type));
     event.timestamp_ms = now_ms;
     event.text = entry->item.text[0] ? entry->item.text : NULL;
-    event.payload_json = payload_json;
     if (!cap_scheduler_parse_session_policy_local(entry->item.session_policy, &event.session_policy)) {
         event.session_policy = CLAW_SESSION_POLICY_TRIGGER;
     }
 
     entry->status = CAP_SCHEDULER_STATUS_RUNNING;
     publish_err = s_cap_scheduler.config.publish_event(&event);
+    cJSON_free(event.payload_json);
     err = publish_err;
     entry->last_fire_ms = now_ms;
     entry->last_error_code = publish_err;

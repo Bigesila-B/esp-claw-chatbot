@@ -75,6 +75,9 @@ esp_err_t http_server_start(void)
     config.server_port = 80;
     config.ctrl_port = HTTP_SERVER_CTRL_PORT;
     config.max_uri_handlers = 56;
+#ifdef EDGE_AGENT_LINGTTS
+    config.max_uri_handlers += 2;
+#endif
     config.stack_size = 8192;
     config.max_open_sockets = 12;
     config.lru_purge_enable = true;
@@ -122,6 +125,9 @@ esp_err_t http_server_stop(void)
     }
 
     http_server_webim_stop();
+#if CONFIG_APP_CLAW_CAP_SKILL_MGR
+    http_server_stop_skill_import_cleanup();
+#endif
     esp_err_t err = httpd_stop(s_ctx.server);
     if (err == ESP_OK) {
         s_ctx.server = NULL;

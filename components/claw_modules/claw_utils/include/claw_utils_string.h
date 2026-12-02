@@ -15,6 +15,7 @@ extern "C" {
 char *claw_utils_string_dup(const char *src);
 char *claw_utils_string_dup_vprintf(const char *fmt, va_list args);
 char *claw_utils_string_dup_printf(const char *fmt, ...);
+char *claw_utils_session_log_path_dup(const char *root, const char *session_id);
 size_t claw_utils_utf8_prefix_len(const char *text, size_t max_bytes);
 
 #ifdef __cplusplus

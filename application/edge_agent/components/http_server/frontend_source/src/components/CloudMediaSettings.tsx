@@ -1,7 +1,8 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
-import { fetchConfigFields, fetchMediaModels, saveDeviceSetting, type MediaKind, type MediaModel } from '../api/client';
+import { fetchConfigFields, fetchMediaModels, saveDeviceSetting, type ConfigPatch, type MediaKind, type MediaModel } from '../api/client';
 import { currentLocale, t } from '../i18n';
 import { saveConfig } from '../state/config';
+import { LingTtsSettings } from './LingTtsSettings';
 import { Banner } from './ui/Banner';
 import { Button } from './ui/Button';
 import { StaticConfigBlock } from './ui/ConfigBlocks';
@@ -9,6 +10,7 @@ import { SelectInput, TextInput } from './ui/FormField';
 import { Switch } from './ui/Switch';
 
 const blank = (): MediaModel => ({ name: '', model: '', url: '', kind: 'image', enabled: false });
+const OFFLINE_TTS = '@lingtts';
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const parseParameters = (text: string) => {
@@ -44,9 +46,30 @@ export const CloudMediaSettings = () => {
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [replyMode, setReplyMode] = createSignal<number>();
+  const [defaultTts, setDefaultTts] = createSignal<string>();
+  const [offlineVoice, setOfflineVoice] = createSignal<number>();
   const [savingMode, setSavingMode] = createSignal(false);
   const [modeError, setModeError] = createSignal('');
   const replyModes = () => [local('关闭', 'Off'), local('文字和语音', 'Text and voice'), local('仅语音', 'Voice only')];
+  const ttsChoices = createMemo(() => {
+    const options: { value: string; label: string; disabled?: boolean }[] = [
+      { value: '', label: local('自动（离线优先）', 'Automatic (offline first)') },
+    ];
+    const voice = offlineVoice();
+    const saved = defaultTts();
+    if (voice !== undefined || saved === OFFLINE_TTS) {
+      const voiceLabel = voice ? local(voice === 1 ? '女声 A' : '女声 B', voice === 1 ? 'Voice A' : 'Voice B')
+        : local('未安装', 'Not installed');
+      options.push({ value: OFFLINE_TTS, label: `LingTTS · ${voiceLabel}`, disabled: !voice });
+    }
+    for (const model of models() ?? []) {
+      if (model.kind === 'tts' && model.enabled) options.push({ value: model.name, label: `${model.name} · ${local('云端', 'Cloud')}` });
+    }
+    if (saved && !options.some(option => option.value === saved)) {
+      options.push({ value: saved, label: `${saved} · ${local('不可用', 'Unavailable')}`, disabled: true });
+    }
+    return options;
+  });
   const parsed = createMemo(() => parseParameters(parameters()));
   const mimo = () => {
     const model = editing();
@@ -74,10 +97,11 @@ export const CloudMediaSettings = () => {
   };
   onMount(() => {
     void refresh();
-    void fetchConfigFields(['tts_reply_mode']).then(config => {
+    void fetchConfigFields(['tts_reply_mode', 'tts_default']).then(config => {
       const mode = config.tts_reply_mode;
       if (mode === '0' || mode === '1' || mode === '2') setReplyMode(Number(mode));
       else setModeError(local('设备未提供语音回复设置。', 'Voice reply settings are unavailable on this device.'));
+      if (typeof config.tts_default === 'string') setDefaultTts(config.tts_default);
     }).catch(e => setModeError((e as Error).message));
     const focus = () => { if (!busy() && document.visibilityState === 'visible') void refresh(true); };
     const timer = window.setInterval(focus, 8000);
@@ -132,19 +156,28 @@ export const CloudMediaSettings = () => {
     }
     void mutate({ action: 'save', profile: { ...profile, ...(key() ? { api_key: key() } : {}) } });
   };
-  const saveReplyMode = async (input: HTMLInputElement) => {
-    const mode = input.valueAsNumber;
-    if (savingMode() || mode === replyMode()) return;
+  const saveSpeechSetting = async (patch: ConfigPatch, apply: () => void, restore: () => void) => {
+    if (savingMode()) return;
     setSavingMode(true); setModeError('');
     try {
-      await saveConfig({ tts_reply_mode: String(mode) });
-      setReplyMode(mode);
+      await saveConfig(patch);
+      apply();
     } catch (e) {
-      input.value = String(replyMode() ?? 0);
+      restore();
       setModeError((e as Error).message);
     } finally {
       setSavingMode(false);
     }
+  };
+  const saveReplyMode = (input: HTMLInputElement) => {
+    const mode = input.valueAsNumber;
+    if (mode !== replyMode()) void saveSpeechSetting({ tts_reply_mode: String(mode) },
+      () => setReplyMode(mode), () => { input.value = String(replyMode() ?? 0); });
+  };
+  const saveDefaultTts = (input: HTMLSelectElement) => {
+    const selection = input.value;
+    if (selection !== defaultTts()) void saveSpeechSetting({ tts_default: selection },
+      () => setDefaultTts(selection), () => { input.value = defaultTts() ?? ''; });
   };
   return (
     <StaticConfigBlock title={local('云端图片与语音模型', 'Cloud image and speech models')} class="border-t border-[var(--color-border-subtle)]">
@@ -159,7 +192,16 @@ export const CloudMediaSettings = () => {
             <Button size="sm" class="min-h-11 sm:min-h-0" variant="primary" disabled={busy()} onClick={() => edit()}>{local('添加模型', 'Add model')}</Button>
           </div>
         </div>
-        <div class="rounded-lg border border-[var(--color-border-subtle)] p-3 text-sm">
+        <div class="space-y-3 rounded-lg border border-[var(--color-border-subtle)] p-3 text-sm">
+          <Show when={defaultTts() !== undefined}>
+            <SelectInput name="tts-default" fieldClass="max-w-md" label={local('默认 TTS', 'Default TTS')}
+              hint={local('用于 /tts 和自动语音回复，切换后立即生效。', 'Used for /tts and automatic voice replies. Changes take effect immediately.')}
+              disabled={savingMode()} onChange={e => saveDefaultTts(e.currentTarget)}>
+              <For each={ttsChoices()}>{option => (
+                <option value={option.value} selected={option.value === defaultTts()} disabled={option.disabled}>{option.label}</option>
+              )}</For>
+            </SelectInput>
+          </Show>
           <label for="tts-reply-mode" class="font-medium">{local('自动语音回复', 'Automatic voice replies')}</label>
           <div class="max-w-md">
             <input id="tts-reply-mode" type="range" min={0} max={2} step={1} value={replyMode() ?? 0}
@@ -174,11 +216,12 @@ export const CloudMediaSettings = () => {
             </div>
           </div>
           <p id="tts-reply-hint" class="mb-0 mt-2 text-xs leading-relaxed text-[var(--color-text-secondary)]">{local(
-            '自动保存。普通回复使用第一个已启用的语音模型。合成失败时会发文字，关闭后仍可用 /tts。',
-            'Saves automatically. Uses the first enabled speech model for regular replies. Falls back to text if needed. /tts still works when off.',
+            '自动保存。关闭自动回复后仍可用 /tts。',
+            'Saves automatically. /tts still works with automatic replies off.',
           )}</p>
           <Banner kind="error" message={modeError()} class="mt-2 wrap-anywhere" />
         </div>
+        <LingTtsSettings onVoiceChange={setOfflineVoice} />
         <details class="rounded-lg border border-[var(--color-border-subtle)] p-3 text-sm">
           <summary class="cursor-pointer font-medium">{local('从聊天配置语音模型', 'Configure speech models from chat')}</summary>
           <p class="mb-0 mt-2 text-[var(--color-text-secondary)]">{local(

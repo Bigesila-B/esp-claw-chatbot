@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "http_server_priv.h"
+#include "app_cloud_media.h"
 
 #if CONFIG_APP_CLAW_CAP_MCP_CLIENT
 #include "cap_mcp_client.h"
@@ -97,6 +98,7 @@ static const config_field_def_t CONFIG_FIELDS[] = {
     CONFIG_FIELD("chat",         auto_stickers),
     CONFIG_FIELD("chat",         sticker_rate),
     CONFIG_FIELD("chat",         tts_reply_mode),
+    CONFIG_FIELD("chat",         tts_default),
 };
 
 static const size_t CONFIG_FIELD_COUNT = sizeof(CONFIG_FIELDS) / sizeof(CONFIG_FIELDS[0]);
@@ -358,6 +360,12 @@ static esp_err_t config_post_handler(httpd_req_t *req)
         cJSON_Delete(root);
         free(config);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid TTS reply mode");
+    }
+    const cJSON *tts_default = cJSON_GetObjectItemCaseSensitive(root, "tts_default");
+    if (tts_default && !app_cloud_media_tts_default_valid(cJSON_GetStringValue(tts_default))) {
+        cJSON_Delete(root);
+        free(config);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid default TTS selection");
     }
 
 #if CONFIG_APP_CLAW_CAP_MCP_CLIENT

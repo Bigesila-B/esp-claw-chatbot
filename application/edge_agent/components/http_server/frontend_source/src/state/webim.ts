@@ -119,6 +119,20 @@ export function createWebChat() {
     const text = command ?? (retry ? draft.pending?.text ?? '' : draft.draft.trim());
     const files = command ? [] : retry ? draft.pending?.files ?? [] : [...draft.files];
     if (!text && !files.length) return;
+    if (text === '/new' && !files.length) {
+      creating = true;
+      try {
+        const created = await createWebimSession();
+        if (!disposed) {
+          if (!command) setThreads(id, { draft: '', error: '' });
+          setSessions(prev => [created, ...prev.filter(s => s.session !== created.session)]);
+          if (active() === id) await select(created.session);
+        }
+      } catch (e) {
+        if (!disposed) setThreads(id, 'error', (e as Error).message);
+      } finally { creating = false; }
+      return;
+    }
     const messageId = retry ? draft.pending!.id : globalThis.crypto?.randomUUID?.() ?? `w-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
       if (!id) {

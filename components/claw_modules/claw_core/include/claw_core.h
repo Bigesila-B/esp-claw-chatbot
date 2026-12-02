@@ -51,6 +51,7 @@ typedef struct claw_core_state *claw_core_handle_t;
 /* Present model errors without forwarding raw provider responses to chat. */
 const char *claw_core_chat_error(const char *detail);
 const char *claw_core_failure_note_reason(const char *text);
+bool claw_core_is_text_tool_call(const char *text);
 
 /** Attach an image to the active request's final reply from a tool callback. */
 esp_err_t claw_core_add_reply_image(claw_core_handle_t core, uint32_t request_id, const char *url);

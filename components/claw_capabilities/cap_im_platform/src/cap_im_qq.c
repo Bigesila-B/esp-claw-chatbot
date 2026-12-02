@@ -47,6 +47,7 @@ static const char *TAG = "cap_im_qq";
 #define CAP_IM_QQ_WS_CLIENT_STACK      8192
 #define CAP_IM_QQ_WS_PRIO              5
 #define CAP_IM_QQ_INBOUND_QUEUE_LEN    8
+#define CAP_IM_QQ_ATTACHMENT_QUEUE_LEN 4
 #define CAP_IM_QQ_DEDUP_CACHE_SIZE     64
 #define CAP_IM_QQ_PATH_BUF_SIZE        256
 #define CAP_IM_QQ_NAME_BUF_SIZE        96
@@ -84,6 +85,13 @@ typedef struct {
 } cap_im_qq_inbound_frame_t;
 
 typedef struct {
+    cJSON *data;
+    unsigned generation;
+    char chat_id[96];
+    char sender_id[96];
+} cap_im_qq_attachment_job_t;
+
+typedef struct {
     char *buf;
     size_t len;
     size_t cap;
@@ -103,12 +111,14 @@ typedef struct {
     TaskHandle_t ws_task;
     TaskHandle_t inbound_task;
     QueueHandle_t inbound_queue;
+    QueueHandle_t attachment_queue;
+    bool attachment_requested;
     volatile int heartbeat_interval_ms;
     volatile int last_seq;
     volatile bool ws_connected;
     volatile bool ws_identify_pending;
     volatile bool ws_should_reconnect;
-    volatile bool stop_requested;
+    atomic_bool stop_requested;
     int msg_type;
     cap_im_qq_ws_assembly_t ws_assembly;
     uint64_t seen_msg_keys[CAP_IM_QQ_DEDUP_CACHE_SIZE];
@@ -117,6 +127,8 @@ typedef struct {
 
 static EXT_RAM_BSS_ATTR cap_im_qq_state_t s_qq;
 static bool s_qq_initialized;
+static atomic_uint s_attachment_generation;
+static portMUX_TYPE s_attachment_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void cap_im_qq_init_defaults(void)
 {
@@ -719,13 +731,20 @@ static esp_err_t cap_im_qq_publish_attachment_event(const char *chat_id,
     return claw_event_router_publish(&event);
 }
 
+static bool cap_im_qq_attachment_current(const void *context)
+{
+    const unsigned *generation = context;
+    return !s_qq.stop_requested && *generation == atomic_load(&s_attachment_generation);
+}
+
 static esp_err_t cap_im_qq_save_attachment(const char *chat_id,
                                            const char *sender_id,
                                            const char *message_id,
                                            const char *attachment_kind,
                                            const char *url,
                                            const char *original_filename,
-                                           const char *mime)
+                                           const char *mime,
+                                           unsigned generation)
 {
     char normalized_url[512];
     char saved_dir[CAP_IM_QQ_PATH_BUF_SIZE];
@@ -763,14 +782,11 @@ static esp_err_t cap_im_qq_save_attachment(const char *chat_id,
         return err;
     }
 
-    err = cap_im_attachment_download_url_to_file(TAG,
-                                                 normalized_url,
-                                                 saved_path,
-                                                 s_qq.max_inbound_file_bytes,
-                                                 &bytes);
-    if (err != ESP_OK) {
-        return err;
-    }
+    err = cap_im_attachment_download_url_if_active(TAG, normalized_url, saved_path,
+                                                   s_qq.max_inbound_file_bytes, &bytes,
+                                                   cap_im_qq_attachment_current, &generation);
+    if (err != ESP_OK) return err;
+    if (!cap_im_qq_attachment_current(&generation)) return ESP_ERR_INVALID_STATE;
 
     content_type = cap_im_qq_is_image_mime(mime) ? "image" : "file";
     payload_json = cap_im_attachment_build_payload_json(
@@ -794,11 +810,11 @@ static esp_err_t cap_im_qq_save_attachment(const char *chat_id,
         return ESP_OK;
     }
 
-    err = cap_im_qq_publish_attachment_event(chat_id,
+    err = cap_im_qq_attachment_current(&generation) ? cap_im_qq_publish_attachment_event(chat_id,
                                              sender_id,
                                              message_id,
                                              content_type,
-                                             payload_json);
+                                             payload_json) : ESP_ERR_INVALID_STATE;
     free(payload_json);
     if (err != ESP_OK) {
         ESP_LOGW(TAG,
@@ -815,7 +831,8 @@ static esp_err_t cap_im_qq_save_attachment(const char *chat_id,
 static void cap_im_qq_handle_attachments(cJSON *attachments,
                                          const char *chat_id,
                                          const char *sender_id,
-                                         const char *message_id)
+                                         const char *message_id,
+                                         unsigned generation)
 {
     cJSON *item = NULL;
 
@@ -835,6 +852,9 @@ static void cap_im_qq_handle_attachments(cJSON *attachments,
              chat_id ? chat_id : "");
 
     cJSON_ArrayForEach(item, attachments) {
+        if (!cap_im_qq_attachment_current(&generation)) {
+            break;
+        }
         const char *url = NULL;
         const char *filename = NULL;
         const char *mime = NULL;
@@ -870,8 +890,8 @@ static void cap_im_qq_handle_attachments(cJSON *attachments,
                                                       kind,
                                                       url,
                                                       filename,
-                                                      mime);
-            if (err != ESP_OK) {
+                                                      mime, generation);
+            if (err != ESP_OK && cap_im_qq_attachment_current(&generation)) {
                 ESP_LOGW(TAG,
                          "Failed to save QQ attachment message=%s err=%s url=%s",
                          message_id,
@@ -885,10 +905,11 @@ static void cap_im_qq_handle_attachments(cJSON *attachments,
 static void cap_im_qq_handle_attachment_field(cJSON *field,
                                               const char *chat_id,
                                               const char *sender_id,
-                                              const char *message_id)
+                                              const char *message_id,
+                                              unsigned generation)
 {
     if (cJSON_IsArray(field)) {
-        cap_im_qq_handle_attachments(field, chat_id, sender_id, message_id);
+        cap_im_qq_handle_attachments(field, chat_id, sender_id, message_id, generation);
     } else if (cJSON_IsObject(field)) {
         cJSON *array = cJSON_CreateArray();
 
@@ -896,46 +917,80 @@ static void cap_im_qq_handle_attachment_field(cJSON *field,
             return;
         }
         cJSON_AddItemReferenceToArray(array, field);
-        cap_im_qq_handle_attachments(array, chat_id, sender_id, message_id);
+        cap_im_qq_handle_attachments(array, chat_id, sender_id, message_id, generation);
         cJSON_Delete(array);
     }
 }
 
-static void cap_im_qq_handle_all_media(cJSON *data,
-                                       const char *chat_id,
-                                       const char *sender_id,
-                                       const char *message_id)
-{
-    static const char *const media_fields[] = {
-        "attachments",
-        "audio",
-        "audios",
-        "voice",
-        "voices",
-        "record",
-        "records",
-        "file",
-        "files",
-        "video",
-        "videos",
-    };
-    size_t i;
+static const char *const s_qq_media_fields[] = {
+    "attachments", "audio", "audios", "voice", "voices", "record",
+    "records", "file", "files", "video", "videos",
+};
 
-    if (!cJSON_IsObject(data)) {
+static void cap_im_qq_queue_media(cJSON *root, cJSON *data,
+                                  const char *chat_id, const char *sender_id,
+                                  const char *message_id)
+{
+    unsigned generation = atomic_load(&s_attachment_generation);
+    if (!s_qq.enable_inbound_attachments || !s_qq.attachment_queue || s_qq.stop_requested) {
         return;
     }
-
-    for (i = 0; i < sizeof(media_fields) / sizeof(media_fields[0]); i++) {
-        cJSON *field = cJSON_GetObjectItem(data, media_fields[i]);
-
-        if (!field) {
-            continue;
+    for (size_t i = 0; i < sizeof(s_qq_media_fields) / sizeof(*s_qq_media_fields); ++i) {
+        const cJSON *field = cJSON_GetObjectItem(data, s_qq_media_fields[i]);
+        if (cJSON_IsObject(field) || (cJSON_IsArray(field) && field->child)) {
+            /* Move the parsed event to the media worker without copying its attachment strings. */
+            cap_im_qq_attachment_job_t job = {
+                .data = cJSON_DetachItemViaPointer(root, data), .generation = generation,
+            };
+            if (!job.data) {
+                return;
+            }
+            strlcpy(job.chat_id, chat_id, sizeof(job.chat_id));
+            strlcpy(job.sender_id, sender_id, sizeof(job.sender_id));
+            if (xQueueSend(s_qq.attachment_queue, &job, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "QQ attachment queue full message=%s", message_id);
+                cJSON_Delete(job.data);
+            }
+            return;
         }
-        cap_im_qq_handle_attachment_field(field, chat_id, sender_id, message_id);
     }
 }
 
-static void cap_im_qq_handle_dispatch(cJSON *data, const char *event_type)
+static void cap_im_qq_discard_attachments(QueueHandle_t queue)
+{
+    cap_im_qq_attachment_job_t job;
+    while (xQueueReceive(queue, &job, 0) == pdTRUE) {
+        cJSON_Delete(job.data);
+    }
+}
+
+static void cap_im_qq_attachment_task(void *arg)
+{
+    QueueHandle_t queue = arg;
+    cap_im_qq_attachment_job_t job;
+    for (;;) {
+        portENTER_CRITICAL(&s_attachment_lock);
+        bool stop = !s_qq.attachment_requested;
+        if (stop) s_qq.attachment_queue = NULL;
+        portEXIT_CRITICAL(&s_attachment_lock);
+        if (stop) break;
+        if (xQueueReceive(queue, &job, pdMS_TO_TICKS(200)) != pdTRUE) {
+            continue;
+        }
+        const char *message_id = cJSON_GetStringValue(cJSON_GetObjectItem(job.data, "id"));
+        for (size_t i = 0; message_id && cap_im_qq_attachment_current(&job.generation) &&
+                i < sizeof(s_qq_media_fields) / sizeof(*s_qq_media_fields); ++i) {
+            cJSON *field = cJSON_GetObjectItem(job.data, s_qq_media_fields[i]);
+            cap_im_qq_handle_attachment_field(field, job.chat_id, job.sender_id, message_id, job.generation);
+        }
+        cJSON_Delete(job.data);
+    }
+    cap_im_qq_discard_attachments(queue);
+    vQueueDelete(queue);
+    claw_task_delete(NULL);
+}
+
+static void cap_im_qq_handle_dispatch(cJSON *root, cJSON *data, const char *event_type)
 {
     char chat_id[96] = {0};
     char sender_id[96] = {0};
@@ -984,8 +1039,6 @@ static void cap_im_qq_handle_dispatch(cJSON *data, const char *event_type)
         return;
     }
 
-    cap_im_qq_handle_all_media(data, chat_id, sender_id, message_id);
-
     if (content && content[0]) {
         if (cap_im_qq_publish_inbound_text(chat_id, sender_id, message_id, content) == ESP_OK) {
             ESP_LOGI(TAG, "QQ inbound %s (%u bytes)", chat_id, (unsigned)strlen(content));
@@ -993,6 +1046,7 @@ static void cap_im_qq_handle_dispatch(cJSON *data, const char *event_type)
             ESP_LOGW(TAG, "Failed to publish QQ inbound message");
         }
     }
+    cap_im_qq_queue_media(root, data, chat_id, sender_id, message_id);
 }
 
 static void cap_im_qq_log_stack_watermark(const char *label)
@@ -1046,7 +1100,7 @@ static void cap_im_qq_process_frame(const char *frame, size_t frame_len)
         if (strcmp(dispatch_type, "READY") == 0) {
             ESP_LOGI(TAG, "QQ gateway ready");
         } else {
-            cap_im_qq_handle_dispatch(data_json, dispatch_type);
+            cap_im_qq_handle_dispatch(root, data_json, dispatch_type);
         }
         break;
     case CAP_IM_QQ_WS_OP_RECONNECT:
@@ -1732,108 +1786,129 @@ static void cap_im_qq_reset_runtime_state(void)
     s_qq.last_seq = -1;
 }
 
-static esp_err_t cap_im_qq_gateway_start(void)
+static void cap_im_qq_stop_attachments(void)
 {
-    BaseType_t ok;
-
-    if (s_qq.app_id[0] == '\0' || s_qq.app_secret[0] == '\0') {
-        ESP_LOGW(TAG, "QQ not configured, skipping gateway start");
-        return ESP_OK;
-    }
-    if (s_qq.ws_task) {
-        return ESP_OK;
-    }
-    s_qq.stop_requested = false;
-    if (!s_qq.inbound_queue) {
-        s_qq.inbound_queue = xQueueCreate(CAP_IM_QQ_INBOUND_QUEUE_LEN,
-                                          sizeof(cap_im_qq_inbound_frame_t));
-        if (!s_qq.inbound_queue) {
-            return ESP_ERR_NO_MEM;
-        }
-    }
-
-    ok = claw_task_create(&(claw_task_config_t){
-                              .name = "qq_inbound",
-                              .stack_size = 8192,
-                              .priority = 5,
-                              .core_id = tskNO_AFFINITY,
-                              .stack_policy = CLAW_TASK_STACK_PREFER_PSRAM,
-                          },
-                          cap_im_qq_inbound_task,
-                          NULL,
-                          &s_qq.inbound_task);
-    if (ok != pdPASS) {
-        vQueueDelete(s_qq.inbound_queue);
-        s_qq.inbound_queue = NULL;
-        s_qq.inbound_task = NULL;
-        return ESP_FAIL;
-    }
-
-    ok = claw_task_create(&(claw_task_config_t){
-                              .name = "qq_ws",
-                              .stack_size = 6144,
-                              .priority = 5,
-                              .core_id = tskNO_AFFINITY,
-                              .stack_policy = CLAW_TASK_STACK_PREFER_PSRAM,
-                          },
-                          cap_im_qq_ws_task,
-                          NULL,
-                          &s_qq.ws_task);
-    if (ok != pdPASS) {
-        s_qq.stop_requested = true;
-        s_qq.ws_task = NULL;
-        while (s_qq.inbound_task) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        vQueueDelete(s_qq.inbound_queue);
-        s_qq.inbound_queue = NULL;
-        return ESP_FAIL;
-    }
-
-    return ESP_OK;
+    /* Only after the inbound producer stops. The task owns the queue and any
+     * active HTTP transfer, so it releases both when the transfer returns. */
+    portENTER_CRITICAL(&s_attachment_lock);
+    QueueHandle_t queue = s_qq.attachment_requested ? s_qq.attachment_queue : NULL;
+    portEXIT_CRITICAL(&s_attachment_lock);
+    if (queue) cap_im_qq_discard_attachments(queue);
+    portENTER_CRITICAL(&s_attachment_lock);
+    s_qq.attachment_requested = false;
+    portEXIT_CRITICAL(&s_attachment_lock);
 }
 
-static esp_err_t cap_im_qq_gateway_stop(void)
+static esp_err_t cap_im_qq_start_attachments(const claw_task_config_t *task)
 {
-    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+    portENTER_CRITICAL(&s_attachment_lock);
+    bool already_running = s_qq.attachment_queue != NULL;
+    if (already_running) s_qq.attachment_requested = true;
+    portEXIT_CRITICAL(&s_attachment_lock);
+    if (already_running) return ESP_OK;
 
-    if (!s_qq.ws_task) {
-        cap_im_qq_reset_runtime_state();
-        return ESP_OK;
-    }
+    QueueHandle_t queue = xQueueCreate(CAP_IM_QQ_ATTACHMENT_QUEUE_LEN, sizeof(cap_im_qq_attachment_job_t));
+    if (!queue) return ESP_ERR_NO_MEM;
+    portENTER_CRITICAL(&s_attachment_lock);
+    s_qq.attachment_queue = queue;
+    s_qq.attachment_requested = true;
+    portEXIT_CRITICAL(&s_attachment_lock);
+    if (claw_task_create(task, cap_im_qq_attachment_task, queue, NULL) == pdPASS) return ESP_OK;
 
-    s_qq.stop_requested = true;
-    s_qq.ws_should_reconnect = true;
-    if (s_qq.ws_client) {
-        esp_websocket_client_stop(s_qq.ws_client);
-    }
+    portENTER_CRITICAL(&s_attachment_lock);
+    s_qq.attachment_queue = NULL;
+    s_qq.attachment_requested = false;
+    portEXIT_CRITICAL(&s_attachment_lock);
+    vQueueDelete(queue);
+    return ESP_FAIL;
+}
 
-    while (s_qq.ws_task && xTaskGetTickCount() < deadline) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-
-    if (s_qq.ws_task) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    while (s_qq.inbound_task && xTaskGetTickCount() < deadline) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-
-    if (s_qq.inbound_task) {
-        return ESP_ERR_TIMEOUT;
-    }
-
+static void cap_im_qq_release_inbound_queue(void)
+{
     if (s_qq.inbound_queue) {
-        cap_im_qq_inbound_frame_t item = {0};
-
+        cap_im_qq_inbound_frame_t item;
         while (xQueueReceive(s_qq.inbound_queue, &item, 0) == pdTRUE) {
             free(item.frame);
         }
         vQueueDelete(s_qq.inbound_queue);
         s_qq.inbound_queue = NULL;
     }
+}
 
+static esp_err_t cap_im_qq_gateway_start(void)
+{
+    if (s_qq.app_id[0] == '\0' || s_qq.app_secret[0] == '\0') {
+        ESP_LOGW(TAG, "QQ not configured, skipping gateway start");
+        return ESP_OK;
+    }
+    if (s_qq.ws_task) {
+        return s_qq.stop_requested ? ESP_ERR_INVALID_STATE : ESP_OK;
+    }
+    if (s_qq.inbound_task) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    cap_im_qq_release_inbound_queue();
+    if (s_qq.stop_requested) cap_im_qq_stop_attachments();
+    s_qq.stop_requested = false;
+    s_qq.inbound_queue = xQueueCreate(CAP_IM_QQ_INBOUND_QUEUE_LEN, sizeof(cap_im_qq_inbound_frame_t));
+    if (!s_qq.inbound_queue) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    claw_task_config_t task = {
+        .name = "qq_attach", .stack_size = 8192, .priority = 5,
+        .core_id = tskNO_AFFINITY, .stack_policy = CLAW_TASK_STACK_PREFER_PSRAM,
+    };
+    if (s_qq.enable_inbound_attachments) {
+        esp_err_t err = cap_im_qq_start_attachments(&task);
+        if (err != ESP_OK) {
+            cap_im_qq_release_inbound_queue();
+            return err;
+        }
+    }
+    task.name = "qq_inbound";
+    if (claw_task_create(&task, cap_im_qq_inbound_task, NULL, &s_qq.inbound_task) != pdPASS) {
+        goto fail;
+    }
+    task.name = "qq_ws";
+    task.stack_size = CAP_IM_QQ_WS_TASK_STACK;
+    if (claw_task_create(&task, cap_im_qq_ws_task, NULL, &s_qq.ws_task) != pdPASS) {
+        goto fail;
+    }
+    return ESP_OK;
+
+fail:
+    s_qq.stop_requested = true;
+    atomic_fetch_add(&s_attachment_generation, 1);
+    while (s_qq.inbound_task) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    cap_im_qq_stop_attachments();
+    cap_im_qq_release_inbound_queue();
+    return ESP_FAIL;
+}
+
+static esp_err_t cap_im_qq_gateway_stop(void)
+{
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+
+    s_qq.stop_requested = true;
+    atomic_fetch_add(&s_attachment_generation, 1);
+    s_qq.ws_should_reconnect = true;
+    if (s_qq.ws_client) {
+        esp_websocket_client_stop(s_qq.ws_client);
+    }
+
+    while ((s_qq.ws_task || s_qq.inbound_task) && xTaskGetTickCount() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (!s_qq.inbound_task) cap_im_qq_stop_attachments();
+    if (s_qq.ws_task || s_qq.inbound_task) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    cap_im_qq_release_inbound_queue();
     cap_im_qq_reset_runtime_state();
     return ESP_OK;
 }

@@ -79,24 +79,26 @@ export const SkillCatalogPage: Component<{ onRestartRequest: () => void }> = (pr
     setError('');
     const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => value.toString(16).padStart(2, '0')).join('');
     const staging = `/.skill-import-${uploadId}`;
-    const stagedPaths = new Set([staging]);
+    const directories = new Set([staging]);
+    let staged = false;
     try {
       const { id, items } = await readSkillFiles(files(), staging);
       if (!catalog.error && catalog()?.skills.some((skill) => skill.id.toLowerCase() === id.toLowerCase())) {
         throw new Error(t('skillUploadExists'));
       }
+      await createFolder(staging);
+      staged = true;
       for (const { file, path } of items) {
         const target = `${staging}/${id}/${path}`;
         const parent = target.slice(0, target.lastIndexOf('/'));
-        if (!stagedPaths.has(parent)) {
+        if (!directories.has(parent)) {
           const parents: string[] = [];
-          for (let dir = parent; !stagedPaths.has(dir); dir = dir.slice(0, dir.lastIndexOf('/'))) {
+          for (let dir = parent; !directories.has(dir); dir = dir.slice(0, dir.lastIndexOf('/'))) {
             parents.push(dir);
           }
-          parents.reverse().forEach((dir) => stagedPaths.add(dir));
+          parents.forEach((dir) => directories.add(dir));
           await createFolder(parent, { recursive: true });
         }
-        stagedPaths.add(target);
         await uploadFile(target, file);
         setProgress((count) => count + 1);
       }
@@ -105,14 +107,16 @@ export const SkillCatalogPage: Component<{ onRestartRequest: () => void }> = (pr
       setShowUpload(false);
     } catch (err) {
       const message = err instanceof Error ? err.message : t('skillUploadFailed');
-      if (stagedPaths.size === 1) setError(message);
+      if (message === 'skill_upload_expired') setError(t('skillUploadExpired'));
+      else if (message === 'skill_upload_busy') setError(t('skillUploadBusy'));
+      else if (!staged) setError(message);
       else if (message === 'skill_exists') setError(t('skillUploadExists'));
       else if (message === 'skill_invalid') setError(t('skillUploadInvalid'));
       else if (message === 'Device storage is full') setError(t('skillUploadStorageFull'));
       else setError(t('skillUploadFailed'));
-      if (stagedPaths.size > 1) {
-        for (const path of [...stagedPaths].reverse()) await deletePath(path).catch(() => {});
-      }
+      if (staged) await deletePath(staging, { recursive: true }).catch((cleanupError: Error) => {
+        if (cleanupError.message === 'skill_upload_recovery_required') setError(t('skillUploadRecovery'));
+      });
     } finally {
       setBusy(false);
     }

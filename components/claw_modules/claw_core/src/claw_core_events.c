@@ -5,6 +5,7 @@
  */
 #include "claw_core_internal.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -67,6 +68,17 @@ const char *claw_core_failure_note_reason(const char *text)
 {
     static const char prefix[] = "Session note: the previous request failed before producing a final answer.\nReason: ";
     return text && strncmp(text, prefix, sizeof(prefix) - 1) == 0 ? text + sizeof(prefix) - 1 : NULL;
+}
+
+bool claw_core_is_text_tool_call(const char *text)
+{
+    static const char tag[] = "<tool_call>";
+    if (!text) return false;
+    while (isspace((unsigned char)*text)) text++;
+    if (strncmp(text, tag, sizeof(tag) - 1) != 0) return false;
+    text += sizeof(tag) - 1;
+    while (isspace((unsigned char)*text)) text++;
+    return *text == '{' || strncmp(text, "<function=", sizeof("<function=") - 1) == 0;
 }
 
 static esp_err_t build_response_payload_json(const claw_core_request_t *request,
